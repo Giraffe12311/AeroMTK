@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>AeroMTK</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.aeromtk.AeroMTK</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AeroMTK</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.4.11</string>
+	<key>CFBundleVersion</key>
+	<string>0.4.11</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>AeroMTK</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.aeromtk.AeroMTK</string>
+			<key>IOClass</key>
+			<string>AeroMTK</string>
+			<key>IOMatchCategory</key>
+			<string>AeroMTK</string>
+			<key>IONetworkRootType</key>
+			<string>airport</string>
+			<key>IOPCIMatch</key>
+			<string>0x061614c3</string>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.driver.corecapture</key>
+		<string>1.0</string>
+		<key>com.apple.iokit.IO80211Family</key>
+		<string>1200.0</string>
+		<key>com.apple.iokit.IONetworkingFamily</key>
+		<string>3.2</string>
+		<key>com.apple.iokit.IOPCIFamily</key>
+		<string>2.9</string>
+		<key>com.apple.iokit.IOSkywalkFamily</key>
+		<string>1.0</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>15.0.0</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>19.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>19.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>19.0</string>
+	</dict>
+	<key>OSBundleRequired</key>
+	<string>Network-Root</string>
+</dict>
+</plist>
