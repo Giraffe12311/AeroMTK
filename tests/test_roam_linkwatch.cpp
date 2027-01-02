@@ -32,17 +32,22 @@ struct RzRingsBridge {
     std::deque<Packet> data, wa, wm;
     std::vector<TxRec> tx;
     bool active() { return true; }
+    bool failed() const { return false; }
+    bool runtimeFailed() const { return false; }
+    uint32_t txMcuWmSubmitted() const { return 0; }
+    bool wmFetchedAtLastSubmit(uint32_t) const { return false; }
     auto& mcu() { return *this; }
     auto& rings() { return *this; }
     auto& io() { return fake; }
     template<typename A, typename B> bool initMacForScan(A&) { return true; }
     bool setUnicastDataRate(unsigned) { return true; }
     bool submit(dma::KernelDeviceIO&, const void* raw, unsigned len,
-                uint8_t statusId = 0, bool hwEnc = false) {
+                uint8_t statusId = 0, bool hwEnc = false, bool = false) {
         const auto* p = static_cast<const uint8_t*>(raw);
         tx.push_back({Packet(p, p + len), statusId, hwEnc});
         return true;
     }
+    bool flushTxDoorbell(dma::KernelDeviceIO&) { return true; }
     bool ingestTxFreeRecord(dma::KernelDeviceIO&, const void*, unsigned) { return true; }
     bool submitMcuCommand(dma::KernelDeviceIO&, bool, const void*, unsigned) { return true; }
     bool pop(std::deque<Packet>& q, uint8_t* p, unsigned cap, uint32_t* n) {
@@ -54,6 +59,18 @@ struct RzRingsBridge {
         return true;
     }
     bool poll(dma::KernelDeviceIO&, uint8_t* p, unsigned cap, uint32_t* n) { return pop(data, p, cap, n); }
+    template <class Fn>
+    bool pollDirect(dma::KernelDeviceIO&, uint32_t maxFrames, Fn&& onFrame, uint32_t* out = nullptr) {
+        uint32_t n = 0;
+        while (!data.empty() && n < maxFrames) {
+            Packet pkt = std::move(data.front());
+            data.pop_front();
+            ++n;
+            if (!onFrame(pkt.data(), static_cast<uint32_t>(pkt.size()))) break;
+        }
+        if (out) *out = n;
+        return true;
+    }
     bool pollBatch(dma::KernelDeviceIO&, uint8_t* out, uint32_t cap, uint32_t& used, uint64_t& count) {
         used = 0; count = 0;
         while (!data.empty() && count < rz616::batch::MaxFrames) {

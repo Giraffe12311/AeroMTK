@@ -38,6 +38,9 @@ struct PendingFrame {
     uint64_t firstMs = 0;
     uint64_t lastMs = 0;
     uint32_t attempts = 0;
+    bool wakeOnFree = false;
+    bool triedEarly = false;
+    void noteTxFree() { if (active() && !triedEarly) wakeOnFree = true; }
 
     uint32_t deferredCount = 0;
     uint32_t recoveredCount = 0;
@@ -53,6 +56,7 @@ struct PendingFrame {
         firstMs = 0;
         lastMs = 0;
         attempts = 0;
+        wakeOnFree = triedEarly = false;
     }
 
     static uint64_t retryGapMs(uint32_t attemptCount) {
@@ -80,14 +84,19 @@ struct PendingFrame {
             lastDrop = DropReason::Expired;
             return Result::Dropped;
         }
-        if (nowMs - lastMs < retryGapMs(attempts)) {
-            return Result::Deferred;
-        }
+        // A WA TX_FREE may return credit before the normal backoff expires.
+        // Allow one early probe per interval. A spurious hint neither burns
+        // the retry budget nor stretches the original expiry deadline.
+        const bool early = nowMs - lastMs < retryGapMs(attempts);
+        if (early && (!wakeOnFree || triedEarly)) return Result::Deferred;
+        wakeOnFree = false;
+        triedEarly = early;
         if (submit(frame, len, hwEncrypt)) {
             clear();
             ++recoveredCount;
             return Result::Sent;
         }
+        if (early) return Result::Deferred;
         ++attempts;
         lastMs = nowMs;
         if (attempts >= kMaxAttempts) {

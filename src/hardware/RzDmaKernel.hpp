@@ -388,6 +388,15 @@ public:
         if (!resource.command || !resource.commandPrepared)
             return false;
 
+        // On x86_64 without an active IOMMU (kBypassed), PCIe DMA is hardware
+        // cache-coherent; skip per-packet virtual IODMACommand::synchronize()
+        // and double mfence on 128 KiB regions while preserving full sync when
+        // an IOMapper is present.
+        if (!resource.mapper) {
+            __atomic_thread_fence(toDevice ? __ATOMIC_RELEASE : __ATOMIC_ACQUIRE);
+            return true;
+        }
+
         __sync_synchronize();
         const IOOptionBits direction = toDevice ? kIODirectionOut : kIODirectionIn;
         if (resource.command->synchronize(direction) != kIOReturnSuccess)

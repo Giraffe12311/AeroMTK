@@ -75,10 +75,33 @@ public:
     static_assert(AllocationBytes <= MaxAllocationPages * PageBytes,
                   "RzRings exceeds the ABI 4 allocation budget");
 
+    enum FailReason : uint32_t {
+        FailNone = 0,
+        FailSetupIdle = 1,
+        FailSetupAlloc = 2,
+        FailSetupPrepare = 3,
+        FailSetupProgram = 4,
+        FailSubmitIova = 5,
+        FailSync = 6,
+        FailReadReg = 7,
+        FailWriteReg = 8,
+        FailTxDmaIdx = 9,
+        FailTxDmaSlot = 10,
+        FailTxDmaToken = 11,
+        FailRxDmaIdx = 12,
+        FailRxBadLen = 13,
+        FailRxTxFreeMalformed = 14,
+        FailRxRearm = 15,
+        FailRxLoopExhausted = 16,
+        FailWaTxFreeMalformed = 17
+    };
+
     RzRings() { resetSoftware(); }
     RzRings(const RzRings &) = delete;
     RzRings &operator=(const RzRings &) = delete;
     bool failed() const { return state_ == Quarantined; }
+    uint32_t lastFailReason() const { return lastFailReason_; }
+    uint32_t rxScatterDropped() const { return rxScatterDropped_; }
 
     // IO must provide exactly the A-side contract documented in Rings.md.
     // Failure after setup starts leaves all successful allocations held for
@@ -107,9 +130,11 @@ public:
     // until both DIDX and a valid firmware TX-free notification are proven.
     // When hwEncrypt is true, MT_TXD3_PROTECT_FRAME is set for WCID=1 firmware-RA
     // unicast data frames (fail-closed if called outside WCID=1 or without FC.Protected).
+    // When deferDoorbell is true, the caller MUST call flushTxDoorbell() after the
+    // burst so TxDescriptorRegion is synced and CIDX is written once for the batch.
     template <class IO>
     bool submit(IO &io, const void *frame, uint32_t len, uint8_t statusId = 0,
-                bool hwEncrypt = false) {
+                bool hwEncrypt = false, bool deferDoorbell = false) {
         if (state_ != Ready || !frame || len < 24 || len > TxPayloadBytes ||
             (statusId && !rz616::link_probe::matches(static_cast<const uint8_t *>(frame), len, statusId)))
             return false;
@@ -123,8 +148,12 @@ public:
                 (frameBytes[1] & 0x40u) == 0u || !fwRaConfigured)
                 return false;
         }
-        if (!observeTxDma(io))
-            return false;
+        bool observedDma = false;
+        if (!deferDoorbell || !txDoorbellPending_ || txSlotsInFlight_ >= RingSlots - 1u) {
+            if (!observeTxDma(io))
+                return false;
+            observedDma = true;
+        }
 
         const uint32_t slot = txProducer_;
         if (slot >= RingSlots || txSlots_[slot].inFlight)
@@ -135,8 +164,10 @@ public:
             return false;
 
         uint32_t token = 0;
-        if (!acquireToken(&token))
-            return false;
+        if (!acquireToken(&token)) {
+            if (observedDma || !observeTxDma(io) || !acquireToken(&token))
+                return false;
+        }
 
         uint32_t txwiIova = 0;
         uint32_t payloadIova = 0;
@@ -144,7 +175,7 @@ public:
         const uint32_t payloadOff = txPayloadOffset(token);
         if (!iovaFor(TxWiRegion, token * TxWiBytes, TxWiBytes, &txwiIova) ||
             !iovaFor(payloadReg, payloadOff, len, &payloadIova)) {
-            failClosed();
+            failClosed(FailSubmitIova);
             return false;
         }
 
@@ -166,9 +197,6 @@ public:
         descriptor->buf1 = 0;
         descriptor->info = 0;
         descriptor->ctrl = (TxWiBytes << 16) | kLastSec0;
-        io.barrier();
-        if (!syncRegion(io, TxDescriptorRegion, true))
-            return false;
 
         tokens_[token].ringSlot = static_cast<uint16_t>(slot);
         txSlots_[slot].inFlight = true;
@@ -176,6 +204,33 @@ public:
         ++txSlotsInFlight_;
         txProducer_ = nextIndex(slot);
 
+        if (deferDoorbell) {
+            txDoorbellPending_ = true;
+            return true;
+        }
+
+        io.barrier();
+        if (!syncRegion(io, TxDescriptorRegion, true))
+            return false;
+        txDoorbellPending_ = false;
+        if (!writeRegister(io, TxRingBar + kCpuIndexOffset, txProducer_))
+            return false;
+        io.barrier();
+        return true;
+    }
+
+    // Commits any TX descriptors queued with deferDoorbell=true in a single
+    // descriptor-ring sync and PCIe CIDX write.
+    template <class IO>
+    bool flushTxDoorbell(IO &io) {
+        if (state_ != Ready)
+            return false;
+        if (!txDoorbellPending_)
+            return true;
+        io.barrier();
+        if (!syncRegion(io, TxDescriptorRegion, true))
+            return false;
+        txDoorbellPending_ = false;
         if (!writeRegister(io, TxRingBar + kCpuIndexOffset, txProducer_))
             return false;
         io.barrier();
@@ -230,17 +285,122 @@ public:
         return true;
     }
 
+    // Zero-intermediate-buffer RX drain for in-kernel consumers: invokes
+    // onFrame(const uint8_t *record, uint32_t len) directly on the DMA buffer
+    // up to maxFrames per call, and batches descriptor rearm + RX CIDX write
+    // once at the end of the burst. onFrame returns false to stop early.
+    template <class IO, class Fn>
+    bool pollDirect(IO &io, uint32_t maxFrames, Fn &&onFrame, uint32_t *processedOut = nullptr) {
+        if (processedOut)
+            *processedOut = 0;
+        if (state_ != Ready || maxFrames == 0 || !beginRx(io))
+            return false;
+        if (!syncRegion(io, RxDescriptorRegion, false)) {
+            failClosed(FailSync);
+            return false;
+        }
+        io.barrier();
+
+        uint32_t delivered = 0;
+        uint32_t lastRearmedSlot = 0;
+        bool needCommit = false;
+        for (uint32_t visited = 0; visited < RingSlots && delivered < maxFrames; ++visited) {
+            const uint32_t slot = rxCursor_;
+            DmaDescriptor *descriptor = descriptorAt(RxDescriptorRegion, slot);
+            const uint32_t ctrl = descriptor->ctrl;
+            if ((ctrl & kDmaDone) == 0)
+                break;
+
+            const uint32_t len = (ctrl >> kSdLen0Shift) & kSdLenMask;
+            if (len == 0 || len > RxBufferBytes) {
+                failClosed(FailRxBadLen);
+                return false;
+            }
+
+            const bool lastSec = (ctrl & kLastSec0) != 0;
+            if (rxDropScatter_ || !lastSec) {
+                if (!rearmRxDescriptor(io, slot)) {
+                    failClosed(FailRxRearm);
+                    return false;
+                }
+                lastRearmedSlot = slot;
+                needCommit = true;
+                rxCursor_ = nextIndex(slot);
+                rxDropScatter_ = !lastSec;
+                ++rxScatterDropped_;
+                continue;
+            }
+
+            const RegionId rxReg = rxDataRegion(slot);
+            const uint32_t rxOff = rxDataOffset(slot);
+            if (!syncRegion(io, rxReg, false)) {
+                failClosed(FailSync);
+                return false;
+            }
+            io.barrier();
+
+            const uint8_t *record = bytesFor(rxReg) + rxOff;
+            const TxFreeResult freeResult = parseTxFree(record, len);
+            if (freeResult == TxFreeMalformed) {
+                failClosed(FailRxTxFreeMalformed);
+                return false;
+            }
+            if (freeResult == TxFreeHandled) {
+                if (!rearmRxDescriptor(io, slot)) {
+                    failClosed(FailRxRearm);
+                    return false;
+                }
+                lastRearmedSlot = slot;
+                needCommit = true;
+                rxCursor_ = nextIndex(slot);
+                continue;
+            }
+
+            const bool keepGoing = onFrame(record, len);
+            if (state_ != Ready)
+                return false;
+            if (!rearmRxDescriptor(io, slot)) {
+                failClosed(FailRxRearm);
+                return false;
+            }
+            lastRearmedSlot = slot;
+            needCommit = true;
+            rxCursor_ = nextIndex(slot);
+            ++delivered;
+            if (!keepGoing)
+                break;
+        }
+
+        if (needCommit) {
+            io.barrier();
+            if (!syncRegion(io, RxDescriptorRegion, true)) {
+                failClosed(FailRxRearm);
+                return false;
+            }
+            if (!writeRegister(io, RxDataRingBar + kCpuIndexOffset, lastRearmedSlot)) {
+                failClosed(FailRxRearm);
+                return false;
+            }
+            io.barrier();
+        }
+        if (processedOut)
+            *processedOut = delivered;
+        return true;
+    }
+
     // Consumes a kind-6 TX-free notification received on the WA RX ring
     // (0x0d4540) so TX tokens are released in real time on MT7922 CONNAC2.
     template <class IO>
     bool ingestTxFreeRecord(IO &io, const uint8_t *record, uint32_t len) {
         if (state_ != Ready || !record || len < 4)
             return false;
-        if (!observeTxDma(io))
+        // Once DIDX has consumed every descriptor, subsequent WA completions
+        // in the same burst only need the TX_FREE evidence.
+        if (txSlotsInFlight_ && !observeTxDma(io))
             return false;
         const TxFreeResult result = parseTxFree(record, len);
         // The WA and data RX paths must reject corrupt release evidence alike.
-        if (result == TxFreeMalformed) failClosed();
+        if (result == TxFreeMalformed) failClosed(FailWaTxFreeMalformed);
         return result == TxFreeHandled;
     }
 
@@ -450,9 +610,15 @@ private:
     uint32_t txProducer_ = 0;
     uint32_t txDmaNext_ = 0;
     uint32_t txSlotsInFlight_ = 0;
+    static_assert(kTxTokenLimit == 512 && kTxTokenFirst == 3, "TX token bitmap layout");
+    uint64_t freeTokens_[8] = {};
     uint32_t txTokenCursor_ = kTxTokenFirst;
     uint32_t rxCursor_ = 0;
     uint32_t unicastDataRate_ = 0x4bu;
+    uint32_t lastFailReason_ = FailNone;
+    uint32_t rxScatterDropped_ = 0;
+    bool rxDropScatter_ = false;
+    bool txDoorbellPending_ = false;
 
     static constexpr RegionId txPayloadRegion(uint32_t token) {
         return static_cast<RegionId>(TxPayloadRegionBase + (token / TxSlotsPerBlock));
@@ -503,12 +669,22 @@ private:
         txDmaNext_ = 0;
         txSlotsInFlight_ = 0;
         txTokenCursor_ = kTxTokenFirst;
+        for (auto &word : freeTokens_) word = ~uint64_t(0);
+        freeTokens_[0] <<= kTxTokenFirst;
         rxCursor_ = 0;
         unicastDataRate_ = 0x4bu;
+        lastFailReason_ = FailNone;
+        rxScatterDropped_ = 0;
+        rxDropScatter_ = false;
+        txDoorbellPending_ = false;
         state_ = Fresh;
     }
 
-    void failClosed() { state_ = Quarantined; }
+    void failClosed(FailReason reason = FailNone) {
+        if (lastFailReason_ == FailNone && reason != FailNone)
+            lastFailReason_ = reason;
+        state_ = Quarantined;
+    }
 
     bool validateRegion(RegionId id) const {
         const Region &region = regions_[id];
@@ -537,7 +713,7 @@ private:
         uint32_t global = 0;
         if (!io.readReg(GlobalControlBar, global) ||
             (global & GlobalBusyMask) != 0) {
-            failClosed();
+            failClosed(FailSetupIdle);
             return false;
         }
         return true;
@@ -549,7 +725,7 @@ private:
         for (uint32_t i = 0; i < RegionCount; ++i) {
             const uint32_t bytes = regionBytes(static_cast<RegionId>(i));
             if (allocatedBytes > MaxAllocationPages * PageBytes - bytes) {
-                failClosed();
+                failClosed(FailSetupAlloc);
                 return false;
             }
 
@@ -557,7 +733,7 @@ private:
             uint32_t iova = 0;
             void *cpu = nullptr;
             if (!io.alloc(bytes, key, iova, cpu)) {
-                failClosed();
+                failClosed(FailSetupAlloc);
                 return false;
             }
 
@@ -569,7 +745,7 @@ private:
             region.held = true;
             allocatedBytes += bytes;
             if (!validateRegion(static_cast<RegionId>(i))) {
-                failClosed();
+                failClosed(FailSetupAlloc);
                 return false;
             }
         }
@@ -587,7 +763,7 @@ private:
             uint32_t iova = 0;
             if (!iovaFor(rxDataRegion(slot), rxDataOffset(slot), RxBufferBytes,
                          &iova)) {
-                failClosed();
+                failClosed(FailSetupPrepare);
                 return false;
             }
             descriptor->buf0 = iova;
@@ -599,7 +775,7 @@ private:
         io.barrier();
         for (uint32_t i = 0; i < RegionCount; ++i) {
             if (!syncRegion(io, static_cast<RegionId>(i), true)) {
-                failClosed();
+                failClosed(FailSetupPrepare);
                 return false;
             }
         }
@@ -657,7 +833,7 @@ private:
     template <class IO>
     bool syncRegion(IO &io, RegionId id, bool toDevice) {
         if (!io.sync(regions_[id].key, toDevice)) {
-            failClosed();
+            failClosed(FailSync);
             return false;
         }
         return true;
@@ -666,7 +842,7 @@ private:
     template <class IO>
     bool readRegister(IO &io, uint32_t offset, uint32_t *value) {
         if (!io.readReg(offset, *value)) {
-            failClosed();
+            failClosed(FailReadReg);
             return false;
         }
         return true;
@@ -675,7 +851,7 @@ private:
     template <class IO>
     bool writeRegister(IO &io, uint32_t offset, uint32_t value) {
         if (!io.writeReg(offset, value)) {
-            failClosed();
+            failClosed(FailWriteReg);
             return false;
         }
         return true;
@@ -686,7 +862,7 @@ private:
         uint32_t deviceIndex = 0;
         if (!readRegister(io, TxRingBar + kDmaIndexOffset, &deviceIndex) ||
             deviceIndex >= RingSlots) {
-            failClosed();
+            failClosed(FailTxDmaIdx);
             return false;
         }
 
@@ -694,14 +870,14 @@ private:
         while (txDmaNext_ != deviceIndex) {
             if (visited++ >= RingSlots ||
                 !txSlots_[txDmaNext_].inFlight) {
-                failClosed();
+                failClosed(FailTxDmaSlot);
                 return false;
             }
             const uint32_t token = txSlots_[txDmaNext_].token;
             if (token < kTxTokenFirst || token >= kTxTokenLimit ||
                 !tokens_[token].owned ||
                 tokens_[token].ringSlot != txDmaNext_) {
-                failClosed();
+                failClosed(FailTxDmaToken);
                 return false;
             }
             tokens_[token].dmaConsumed = true;
@@ -718,13 +894,21 @@ private:
     bool acquireToken(uint32_t *token) {
         if (!token)
             return false;
-        const uint32_t tokenCapacity = kTxTokenLimit - kTxTokenFirst;
-        for (uint32_t left = 0; left < tokenCapacity; ++left) {
-            const uint32_t candidate = txTokenCursor_;
-            txTokenCursor_ = candidate + 1u < kTxTokenLimit ?
-                              candidate + 1u : kTxTokenFirst;
-            if (tokens_[candidate].owned)
-                continue;
+        // Preserve round-robin reuse. Inspect at most eight words and the
+        // wrapped prefix instead of walking 509 token structures on a full ring.
+        const uint32_t first = txTokenCursor_ >> 6;
+        const uint64_t high = ~uint64_t(0) << (txTokenCursor_ & 63u);
+        for (uint32_t step = 0; step <= 8; ++step) {
+            const uint32_t word = (first + step) & 7u;
+            uint64_t bits = freeTokens_[word];
+            if (step == 0) bits &= high;
+            if (step == 8) bits &= ~high;
+            if (!bits) continue;
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+            const uint32_t candidate = (word << 6) + bit;
+            if (candidate < kTxTokenFirst || tokens_[candidate].owned) return false;
+            freeTokens_[word] &= ~(uint64_t(1) << bit);
+            txTokenCursor_ = candidate + 1u < kTxTokenLimit ? candidate + 1u : kTxTokenFirst;
             tokens_[candidate].owned = true;
             tokens_[candidate].ringSlot = kNoTokenSlot;
             tokens_[candidate].dmaConsumed = false;
@@ -751,6 +935,7 @@ private:
             return;
         state.owned = false;
         state.ringSlot = kNoTokenSlot;
+        freeTokens_[token >> 6] |= uint64_t(1) << (token & 63u);
     }
 
     TxFreeResult parseTxFree(const uint8_t *record, uint32_t descriptorLen) {
@@ -797,7 +982,7 @@ private:
         uint32_t deviceIndex = 0;
         if (!readRegister(io, RxDataRingBar + kDmaIndexOffset, &deviceIndex) ||
             deviceIndex >= RingSlots) {
-            failClosed();
+            failClosed(FailRxDmaIdx);
             return false;
         }
         return true;
@@ -815,7 +1000,7 @@ private:
             }
             const uint32_t slot = rxCursor_;
             if (!syncRegion(io, RxDescriptorRegion, false)) {
-                failClosed();
+                failClosed(FailSync);
                 return false;
             }
             io.barrier();
@@ -831,13 +1016,31 @@ private:
             const uint32_t len =
                 (ctrl >> kSdLen0Shift) & kSdLenMask;
             if (len == 0 || len > RxBufferBytes) {
-                failClosed();
+                failClosed(FailRxBadLen);
                 return false;
             }
+
+            // MT7922 CONNAC2 splits >4096-byte RX MPDUs (e.g. 802.11ax 7935B A-MSDUs,
+            // especially under sniffer/RFCR=0) across multiple descriptors where LS0=0
+            // marks non-final segments and continuation buffers carry raw payload bytes
+            // with no RXD header. Drop multi-descriptor scatter chains cleanly without
+            // feeding continuation payload bytes into parseTxFree().
+            const bool lastSec = (ctrl & kLastSec0) != 0;
+            if (rxDropScatter_ || !lastSec) {
+                if (!rearmRx(io, slot)) {
+                    failClosed(FailRxRearm);
+                    return false;
+                }
+                rxCursor_ = nextIndex(slot);
+                rxDropScatter_ = !lastSec;
+                ++rxScatterDropped_;
+                continue;
+            }
+
             const RegionId rxReg = rxDataRegion(slot);
             const uint32_t rxOff = rxDataOffset(slot);
             if (!syncRegion(io, rxReg, false)) {
-                failClosed();
+                failClosed(FailSync);
                 return false;
             }
             io.barrier();
@@ -845,13 +1048,13 @@ private:
             const uint8_t *record = bytesFor(rxReg) + rxOff;
             TxFreeResult freeResult = parseTxFree(record, len);
             if (freeResult == TxFreeMalformed) {
-                failClosed();
+                failClosed(FailRxTxFreeMalformed);
                 return false;
             }
 
             if (freeResult == TxFreeHandled) {
                 if (!rearmRx(io, slot)) {
-                    failClosed();
+                    failClosed(FailRxRearm);
                     return false;
                 }
                 rxCursor_ = nextIndex(slot);
@@ -864,7 +1067,7 @@ private:
             }
             memcpy(out, record, len);
             if (!rearmRx(io, slot)) {
-                failClosed();
+                failClosed(FailRxRearm);
                 return false;
             }
             rxCursor_ = nextIndex(slot);
@@ -872,8 +1075,25 @@ private:
             return true;
         }
 
-        failClosed();
+        failClosed(FailRxLoopExhausted);
         return false;
+    }
+
+    template <class IO>
+    bool rearmRxDescriptor(IO &io, uint32_t slot) {
+        const RegionId rxReg = rxDataRegion(slot);
+        uint32_t dataIova = 0;
+        if (!iovaFor(rxReg, rxDataOffset(slot), RxBufferBytes,
+                     &dataIova))
+            return false;
+        if (!syncRegion(io, rxReg, true))
+            return false;
+        DmaDescriptor *descriptor = descriptorAt(RxDescriptorRegion, slot);
+        descriptor->buf0 = dataIova;
+        descriptor->buf1 = 0;
+        descriptor->info = 0;
+        descriptor->ctrl = (RxBufferBytes << kSdLen0Shift) | kLastSec0;
+        return true;
     }
 
     template <class IO>

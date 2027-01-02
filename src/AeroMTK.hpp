@@ -7,6 +7,8 @@
 #include "LinkTypes.hpp"
 #include "hardware/RzRingsBridge.hpp"
 #include "Mt7922Core.hpp"
+#include "DataPathRecovery.hpp"
+#include "WorkerState.hpp"
 
 class AeroMTK;
 class AeroMTKInterface;
@@ -68,6 +70,10 @@ public:
     uint32_t linkState() const { return fLinkState; }
     const rz616_wifi_link_info& linkInfo() const { return fLink; }
     uint16_t liveGiNs() const { return fLiveGiNs; }
+    bool isPowerOn() const { return __atomic_load_n(&fPowerOn, __ATOMIC_ACQUIRE); }
+    void setPowerOn(bool on) { __atomic_store_n(&fPowerOn, on, __ATOMIC_RELEASE); }
+    bool stopping() const { return fWorker.stopping(); }
+    bool started() const { return __atomic_load_n(&fStarted, __ATOMIC_ACQUIRE); }
     void postAvailable(bool avail);
     void notifyAvailable();
     void postEvent(uint32_t msgType, void* data, size_t len);
@@ -111,10 +117,14 @@ private:
     static void deliverRxEth(void* ctx, const uint8_t* eth, uint32_t len);
     static void workerEntry(void* parameter, wait_result_t waitResult);
     void workerMain();
+    IOReturn workerAction(IOCommandGate::Action action, void* a0 = nullptr,
+                          void* a1 = nullptr, void* a2 = nullptr, void* a3 = nullptr);
     static IOReturn recoveryGated(OSObject* owner, void* resume, void*, void*, void*);
-    bool recoverDataPath();
+    bool recoverDataPath(uint32_t* failedStepOut = nullptr);
+    bool awaitPowerRetry(bool limited, uint32_t step);
     void pushScanResultsLocked(bool finishScan);
     void drainTxQueue();
+    void flushRxQueue();
     void deactivateHardware();
 
     IOPCIDevice*            fPci = nullptr;
@@ -136,12 +146,12 @@ private:
 
     // Background worker thread for non-blocking FW load, scan, join, and online TX/RX
     thread_t                fWorkerThread = nullptr;
-    volatile bool           fStopping = false;
-    bool                    fWorkerExited = true;
+    airport_worker::State   fWorker{};
     airport_scan::Ticket    fScanTicket{}; // protected by fHwLock
     bool                    fJoinRequested = false;
     bool                    fLeaveRequested = false;
     uint32_t                fWorkEvent = 0;
+    airport_recovery::PowerRetry fPowerRetry{}; // protected by fHwLock
 
     struct PendingJoin {
         uint32_t seq;
@@ -158,9 +168,12 @@ private:
     uint32_t                fStoredKeyType = 0;
 
     static constexpr uint32_t kMaxScanCache = 64;
-    static constexpr uint32_t kTxRingCap = 512;
+    static constexpr uint32_t kTxRingCap = 1024;
     static constexpr uint32_t kMaxFrameLen = 1600;
+    static constexpr uint32_t kTxSlotStride = 1664; // >= kTxHeadroom(20) + kMaxFrameLen(1600), 64B aligned
+    static_assert(kTxSlotStride >= Mt7922Core::kTxHeadroom + kMaxFrameLen, "TX slot headroom");
     struct MetricsCache {
+        uint32_t    scanTxWait = 0, scanTxResumed = 0;
         bool        valid = false;
         uint32_t    txSent = 0, txDrop = 0, txDropFlush = 0, txDropSubmit = 0;
         uint32_t    txDropEnqueue = 0, txDropInactive = 0, txDropFull = 0, txDropBadLen = 0, txDropCopy = 0;
@@ -168,8 +181,14 @@ private:
         uint32_t    txFree = 0, txDeferred = 0, txRecovered = 0;
         uint32_t    txSubExpired = 0, txSubExhausted = 0, txSubCrypto = 0, txSubInvalid = 0;
         uint32_t    wpa2Ok = 0, wpa2Err = 0, hwTxEnc = 0, hwRxDec = 0, hwCryptoErr = 0;
-        uint32_t    scanDone = 0, scanCancel = 0, scanTimeout = 0, lastScanMs = 0;
+        uint32_t    scanRetries = 0, scanSubmitTimeouts = 0, scanAway = 0, scanReturn = 0;
+        Mt7922Core::ScanTrace scanTrace{};
+        uint32_t    scanDeadline = 0, scanBudget = 0, scanShort = 0, scanIdle = 0, scanAbsence = 0;
+        uint32_t    scanBatches = 0, scanMismatch = 0, scanInvalid = 0, scanDoneEvt = 0;
+        uint32_t    txBa = 0, txRate = 0;
+        uint32_t    scanDone = 0, scanCancel = 0, scanTimeout = 0, lastScanMs = 0, lastScanEvt = 0;
         uint32_t    probeAck = 0, probeNoAck = 0, csaEvents = 0;
+        uint32_t    rxScatterDrop = 0, rxOversizeOk = 0;
         uint32_t    phyBw = 0, phyRate = 0, phyGi = 0;
         const char* hwCrypto = nullptr;
         const char* phySource = nullptr;
@@ -179,7 +198,7 @@ private:
         Mt7922ScanAp joinTarget;
         Mt7922ScanAp joinPrev;
         Mt7922ScanAp roamTarget;
-        uint8_t      txFrame[Mt7922Core::kTxHeadroom + kMaxFrameLen];
+        uint16_t     txLens[kTxRingCap];
         MetricsCache metricsCache;
     };
     rz616_beacon_msg*       fScanCache = nullptr;
@@ -189,9 +208,9 @@ private:
     // Kernel-internal TX ring (outputPacket -> workerMain -> WFDMA)
     IOSimpleLock*           fTxLock = nullptr;
     uint8_t*                fTxBuf = nullptr;
-    uint16_t                fTxLens[kTxRingCap] = {};
     uint32_t                fTxHead = 0;
     uint32_t                fTxCount = 0;
+    uint32_t                fRxQueued = 0;
     bool                    fDataActive = false;
     uint32_t                fTxSent = 0;
     uint32_t                fTxFlushed = 0;
@@ -200,6 +219,7 @@ private:
     uint32_t                fOnlineScans = 0;
     uint32_t                fCachedScans = 0;
     uint32_t                fOnlineScanBusy = 0;
+    uint32_t                fScanTxWait = 0, fScanTxResumed = 0;
     uint32_t                fRoamOk = 0;
     uint32_t                fRoamFail = 0;
     uint32_t                fRoamRestore = 0;

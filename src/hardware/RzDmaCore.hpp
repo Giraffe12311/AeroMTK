@@ -329,6 +329,11 @@ private:
     }
 
     Entry *findKey(uint32_t key) {
+        if (key > 0 && key <= MaxSlots) {
+            Entry &fast = entries_[key - 1u];
+            if (fast.state != SlotState::Free && fast.key == key)
+                return &fast;
+        }
         for (uint32_t i = 0; i < MaxSlots; ++i) {
             if (entries_[i].state != SlotState::Free && entries_[i].key == key)
                 return &entries_[i];

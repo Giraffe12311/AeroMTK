@@ -273,29 +273,30 @@ struct PhyProfile {
     size_t appendAssocIes(uint8_t *dst, size_t cap, uint8_t band) const {
         size_t o = 0;
         if (ht && o + 28u <= cap) {
-            // HT Capabilities IE (ID=45, len=26): 20/40MHz (if negotiated), SGI20/40, 2SS MCS0..15, no LDPC
+            // HT Capabilities IE (ID=45, len=26): LDPC, 20/40MHz (if negotiated), SGI20/40, 2SS MCS0..15
             uint8_t ie[28] = {};
             ie[0] = 0x2du;
             ie[1] = 26u;
-            uint16_t hcap = 0x000cu; // SMPS disabled (bits 2..3 = 3)
+            uint16_t hcap = 0x000du; // LDPC coding (bit 0) + SMPS disabled (bits 2..3 = 3)
             if (bw >= 1u) hcap |= (1u << 1); // 20/40 MHz supported
             hcap |= (1u << 5); // Short GI 20 MHz
             if (bw >= 1u) hcap |= (1u << 6); // Short GI 40 MHz
             hcap |= (1u << 8); // Rx STBC 1SS
             ie[2] = static_cast<uint8_t>(hcap & 0xffu);
             ie[3] = static_cast<uint8_t>(hcap >> 8);
-            ie[4] = 0x1bu; // A-MPDU: max 64K (3), spacing 16us (6 << 2)
+            ie[4] = 0x17u; // A-MPDU: max 64K (3), spacing 4us (5 << 2)
             ie[5] = 0xffu; // MCS 0..7
             ie[6] = 0xffu; // MCS 8..15 (2SS)
             memcpy(dst + o, ie, sizeof(ie));
             o += sizeof(ie);
         }
         if (band == 1u && vht && o + 14u <= cap) {
-            // VHT Capabilities IE (ID=191, len=12): 80/160MHz, SGI80/160, 2SS MCS0..9
+            // VHT Capabilities IE (ID=191, len=12): LDPC, 80/160MHz, SGI80/160, 2SS MCS0..9
             uint8_t ie[14] = {};
             ie[0] = 0xbfu;
             ie[1] = 12u;
             uint32_t vcap = (0u << 0) |  // Max MPDU 3895 (fits 4096B RX buffer with RXD)
+                            (1u << 4) |  // Rx LDPC
                             (1u << 5) |  // Short GI 80 MHz
                             (1u << 8) |  // Rx STBC 1SS
                             (7u << 23);  // Max A-MPDU exponent = 7
@@ -796,7 +797,7 @@ inline size_t buildStaRecAssoc(uint8_t *buf, size_t cap, const uint8_t bssid[6],
     if (hasHt) {
         wr16(buf + o + 0, 0x0009u);
         wr16(buf + o + 2, 8u);
-        uint16_t hcap = 0x000cu | (1u << 8);
+        uint16_t hcap = 0x000du | (1u << 8);
         if (phy.bw >= 1u) hcap |= (1u << 1);
         if (phy.sgi20) hcap |= (1u << 5);
         if (phy.bw >= 1u && phy.sgi40) hcap |= (1u << 6);
@@ -831,7 +832,7 @@ inline size_t buildStaRecAssoc(uint8_t *buf, size_t cap, const uint8_t bssid[6],
     if (hasVht) {
         wr16(buf + o + 0, 0x000au);
         wr16(buf + o + 2, 16u);
-        uint32_t vcap = (0u << 0) | (phy.sgi80 ? (1u << 5) : 0u) |
+        uint32_t vcap = (0u << 0) | (1u << 4) | (phy.sgi80 ? (1u << 5) : 0u) |
                         (1u << 8) | (7u << 23);
         if (phy.bw == 3u) vcap |= (1u << 2) | (phy.sgi160 ? (1u << 6) : 0u);
         wr32(buf + o + 4, vcap);

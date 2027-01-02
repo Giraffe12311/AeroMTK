@@ -16,7 +16,36 @@ inline constexpr uint8_t channels[] = {
     52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144
 };
 static_assert(sizeof(channels) == 38);
+// First 22 channels are active non-DFS (13 x 2.4 GHz + 9 x 5 GHz 36..48, 149..165).
+// Associated scans are paced by the worker. Never cross a band boundary in
+// one command. A complete sweep still covers the non-DFS prefix exactly once.
+inline constexpr uint8_t kOnlineChannelCount = 22u;
 inline constexpr uint8_t kScanFuncSplitScan = 0x20u; // CONNAC2 SCAN_FUNC_SPLIT_SCAN (BIT(5))
+inline constexpr uint8_t kBurst = 3u;
+inline uint8_t burstSize(uint8_t first) {
+    if (first >= kOnlineChannelCount) return 0;
+    const unsigned remaining = (first < 13u ? 13u : kOnlineChannelCount) - first;
+    return static_cast<uint8_t>(remaining < kBurst ? remaining : kBurst);
+}
+
+// Sample frame deltas, not instantaneous TX queue occupancy. A sustained
+// download can leave the transmit queue empty between TCP acknowledgements.
+struct Load {
+    uint64_t since = 0;
+    uint32_t total = 0;
+    bool ready = false, busy = false;
+    bool sample(uint64_t now, uint32_t frames) {
+        if (!ready || now < since || now - since >= 100u) {
+            busy = ready && now > since && now - since <= 500u &&
+                   static_cast<uint32_t>(frames - total) >= now - since;
+            since = now;
+            total = frames;
+            ready = true;
+        }
+        return busy;
+    }
+};
+
 inline bool isHiddenSsid(const uint8_t* ssid, uint8_t len) {
     if (!ssid || len == 0u) return true;
     for (uint8_t i = 0; i < len; ++i) {
@@ -47,20 +76,17 @@ struct __attribute__((packed)) Request {
     Ssid extSsids[6];
     uint8_t bssid[6], randomMac[6], pad[63], ssidTypeExt;
 
-    void fill(uint8_t seq, bool online, const uint8_t* target = nullptr, uint8_t len = 0) {
+    void fill(uint8_t seq, bool online, const uint8_t* target = nullptr, uint8_t len = 0, uint8_t first = 0) {
         memset(this, 0, sizeof(*this));
         seqNum = seq;
         version = 1;
-        // Active scan (scanType=1, probeReqNum=2) with CONNAC2 SCAN_FUNC_SPLIT_SCAN
-        // matches Linux mt76_connac_mcu_hw_scan() so firmware actively probes
-        // off-channel hotspots while keeping the associated BSS alive.
+        // Keep the host's short channel lists but let CONNAC2 schedule
+        // off-channel dwell and home-channel returns within each command.
         scanType = 1;
         probeReqNum = 2;
         ssidType = 1; // BIT(0): wildcard SSID
         scanFunc = kScanFuncSplitScan;
-        // Align with Linux mt76_connac_mcu.h: BIT(2) = specified SSID + wildcard SSID.
-        // Enabled for BOTH offline and online split-scans so hidden SSIDs can be
-        // actively probed whether disconnected, switching networks, or roaming.
+        // BIT(2) requests both directed and wildcard probes.
         if (target && len && len <= 32 && !isHiddenSsid(target, len)) {
             ssidType = 4; // BIT(2): specified SSID + wildcard SSID
             ssidTypeExt = 0;
@@ -69,18 +95,18 @@ struct __attribute__((packed)) Request {
             memcpy(ssids[0].value, target, len);
         }
         channelType = 4;
-        channelsNum = 32;
-        extChannelsNum = 6;
-        for (unsigned i = 0; i < sizeof(channels); ++i) {
+        const unsigned totalCh = online ? burstSize(first) : static_cast<unsigned>(sizeof(channels));
+        channelsNum = static_cast<uint8_t>(totalCh > 32u ? 32u : totalCh);
+        extChannelsNum = static_cast<uint8_t>(totalCh > 32u ? (totalCh - 32u) : 0u);
+        for (unsigned i = 0; i < totalCh; ++i) {
             Channel& c = i < 32 ? primary[i] : extChannels[i - 32];
-            c.ch = channels[i];
+            c.ch = channels[(online ? first : 0u) + i];
             c.band = c.ch <= 14 ? 1 : 2;
         }
-        // Use explicit bounded dwell times on both offline and online split-scans
-        // (dwell=0 lets MT7922 pick slow defaults that exceed host windows across
-        // 38 channels) and timeoutValue=0 matching Linux mt76_connac_mcu_hw_scan().
-        channelDwellTime = online ? 60 : 85;
-        channelMinDwellTime = online ? 30 : 40;
+        // Zero requests the firmware defaults, not zero airtime. Preserve
+        // the previously tested disconnected scan parameters.
+        channelDwellTime = online ? 0 : 85;
+        channelMinDwellTime = online ? 0 : 40;
         timeoutValue = 0;
         memset(bssid, 0xff, sizeof(bssid));
     }
@@ -92,20 +118,37 @@ static_assert(sizeof(Request) == 1186, "MT7922 scan ABI");
 struct Ticket {
     uint32_t serial = 0;
     bool pending = false, queued = false;
+    // Keep the original menu request while a short TX burst drains.
+    // All ticket operations, including retries, run under the HW lock.
+    static constexpr uint64_t kWaitMs = 100, kRecheckMs = 5;
+    bool waiting = false;
+    uint64_t waitStart = 0, checked = 0;
+    bool expired(uint64_t now) const {
+        return waiting && (now < waitStart || now - waitStart >= kWaitMs);
+    }
+    bool deferTx(uint32_t id, uint64_t now) {
+        if (!matches(id) || queued || expired(now)) return false;
+        if (!waiting) waitStart = now;
+        checked = now;
+        waiting = queued = true;
+        return true;
+    }
     void request() {
         if (pending) return;
         if (++serial == 0) ++serial;
         pending = queued = true;
     }
-    uint32_t take() {
+    uint32_t take(uint64_t now = 0, bool online = false) {
         if (!queued) return 0;
+        if (online && waiting && !expired(now) && now >= checked && now - checked < kRecheckMs)
+            return 0;
         queued = false;
         return serial;
     }
     bool matches(uint32_t id) const { return pending && serial == id; }
     bool finish(uint32_t id) {
         if (!matches(id)) return false;
-        queued = pending = false;
+        waiting = queued = pending = false;
         return true;
     }
     bool abort() { return finish(serial); }
@@ -114,18 +157,69 @@ struct Ticket {
 // Timestamps are monotonic milliseconds. The worker is the only writer.
 struct Window {
     static constexpr uint64_t kCooldownMs = 8000;
-    // MT7922 CONNAC2 38-channel online SPLIT_SCAN (22 active + 16 passive DFS
-    // interleaved with home-channel traffic) can take 6..10.5 s under load;
-    // allow 11.5 s collect window so firmware finishes and emits SCAN_DONE
-    // while explicit abort still cancels immediately.
-    static constexpr uint64_t kCollectTimeoutMs = 11500;
-    static constexpr uint64_t kHardTimeoutMs = 12500;
+    static constexpr uint64_t kHomeMs = 45;
+    static constexpr uint64_t kBusyHomeMs = 125;
+    static constexpr uint64_t kCollectTimeoutMs = 900;
+    static constexpr uint64_t kEventGraceMs = 300;
+    static constexpr uint64_t kSweepMs = 4200;
+    static constexpr uint64_t kHardTimeoutMs = kSweepMs + 400;
     static constexpr uint64_t kSettleMs = 250;
 
-    enum class Phase { Idle, Collect, Cancel, Settle };
+    static constexpr uint64_t kSubmitMs = 150, kRetryMs = 25;
+    enum class Phase { Idle, Submit, Collect, Home, Cancel, Settle };
+    uint64_t submitSince = 0;
+    uint32_t submitRetries = 0, submitTimeouts = 0;
+    uint64_t awaySince = 0;
+    bool away = false, bssKnown = false;
+    uint32_t awayNotices = 0, returnNotices = 0;
+    // Ignore duplicate absence messages. A missing return notification
+    // cannot throttle the queue indefinitely or across batch boundaries.
+    void noteBssState(uint64_t now, bool absent) {
+        if (!collecting() || fwDone || now < issued || now < start || now - start >= kSweepMs) return;
+        if (bssKnown && away == absent) return;
+        bssKnown = true;
+        if (absent) {
+            if (!away) { away = true; awaySince = now; ++awayNotices; }
+        } else {
+            if (away) ++returnNotices;
+            away = false;
+        }
+        noteBssEvent(now);
+    }
+    uint32_t txLimit(uint64_t now) const {
+        if (!collecting() || fwDone) return 128u;
+        return away && now >= awaySince && now - awaySince < 24u ? 8u : 32u;
+    }
+    bool needsCancel() const {
+        return !fwDone && (phase == Phase::Collect || phase == Phase::Cancel);
+    }
     enum class Outcome : uint8_t { None = 0, Done, Cancelled, TimedOut };
     Phase phase = Phase::Idle;
-    uint64_t start = 0, next = 0;
+    uint64_t start = 0, next = 0, issued = 0, homeSince = 0;
+    uint8_t target[32] = {};
+    uint8_t targetLen = 0, issuedCount = 0;
+    // A lost completion must not permanently starve the later 5 GHz groups.
+    static constexpr uint8_t order[] = {0, 13, 3, 16, 6, 19, 9, 12};
+    static_assert(sizeof(order) == 8u, "update the eight-batch sweep and tests together");
+    uint8_t startGroup = 0;
+    uint32_t mismatches = 0, invalidCounts = 0, batches = 0;
+    // Sequence 1 is reserved for the disconnected scan. The command header
+    // has a separate 4-bit sequence, independent of the scan payload.
+    uint8_t nextSeq() const { return (seq < 2u || seq >= 127u) ? 2u : static_cast<uint8_t>(seq + 1u); }
+    uint64_t collectBudget = kCollectTimeoutMs;
+    // A BSS notification close to the cutoff may precede SCAN_DONE.
+    // Only a matching completion can finish a batch. Repeated notices
+    // cannot keep it alive past the fixed per-command and sweep limits.
+    void noteBssEvent(uint64_t now) {
+        if (!collecting() || fwDone || now < issued || now < start) return;
+        const uint64_t age = now - issued;
+        if (age >= kCollectTimeoutMs || now - start >= kSweepMs) return;
+        if (age + kEventGraceMs > collectBudget) collectBudget = age + kEventGraceMs;
+    }
+    bool due(uint64_t now) const {
+        return now < issued || now < start || now - issued >= collectBudget ||
+               now - start >= kSweepMs;
+    }
     bool attempted = false;
     bool fwDone = false;
     bool cancelled = false;
@@ -134,67 +228,132 @@ struct Window {
     uint8_t completedChans = 0;
     uint32_t frames = 0;
     bool active() const { return phase != Phase::Idle; }
+    bool cooling(uint64_t now) const {
+        return attempted && now >= start && now - start < kCooldownMs;
+    }
     bool collecting() const { return phase == Phase::Collect; }
 
     Outcome outcome() const {
         if (cancelled) return Outcome::Cancelled;
         if (timedOut)  return Outcome::TimedOut;
-        if (fwDone)    return Outcome::Done;
+        if (fwDone && completedChans == kOnlineChannelCount) return Outcome::Done;
         return Outcome::None;
     }
 
     void markFirmwareDone(uint8_t doneSeq, uint8_t chans) {
-        if (!active()) return;
-        if (doneSeq != 0 && seq != 0 && doneSeq != seq) return;
+        if (!active() || phase == Phase::Home || phase == Phase::Submit || fwDone) return;
+        if ((doneSeq & 0x7fu) != seq) { ++mismatches; return; }
+        if (chans > issuedCount || (collecting() && chans != issuedCount)) {
+            ++invalidCounts;
+            return;
+        }
+        completedChans += chans;
         fwDone = true;
-        completedChans = chans;
     }
 
     template<typename Send>
-    bool begin(uint64_t now, bool busy, uint8_t scanSeq, Send send, bool forceDirected = false) {
-        if (active() || busy) return false;
-        if (!forceDirected && attempted && now >= start && now - start < kCooldownMs) return false;
-        attempted = true;
-        start = now;
+    bool issue(uint64_t now, Send send) {
+        const uint8_t candidate = nextSeq();
+        const uint8_t offset = order[(startGroup + batches) % sizeof(order)];
+        if (!send(candidate, offset, target, targetLen)) return false;
+        seq = candidate;
+        issued = now;
+        bssKnown = away = false;
+        collectBudget = kCollectTimeoutMs;
+        issuedCount = burstSize(offset);
+        ++batches;
         fwDone = false;
-        cancelled = false;
-        timedOut = false;
-        seq = scanSeq;
-        completedChans = 0;
-        frames = 0;
-        if (!send()) return false;
         phase = Phase::Collect;
         return true;
     }
-    // If the MCU queue is full, keep serving TX/RX until cancellation or
-    // firmware timeout. Never sleep or poll either data ring here.
-    template<typename Cancel>
-    bool advance(uint64_t now, bool abort, Cancel cancel) {
+
+    // No command is in flight until issue() commits its scan sequence.
+    // Retry from the normal worker loop so RX and TX remain serviceable.
+    template<typename Send>
+    void startBatch(uint64_t now, Send send) {
+        if (issue(now, send)) return;
+        phase = Phase::Submit;
+        submitSince = now;
+        next = now + kRetryMs;
+    }
+
+    template<typename Send>
+    bool begin(uint64_t now, bool busy, const uint8_t* ssid, uint8_t len,
+               Send send, bool forceDirected = false) {
+        if (active() || busy) return false;
+        if (!forceDirected && cooling(now)) return false;
+        if (timedOut && batches)
+            startGroup = static_cast<uint8_t>((startGroup + batches) % sizeof(order));
+        else if (fwDone && completedChans == kOnlineChannelCount)
+            startGroup = 0;
+        attempted = true;
+        start = now;
+        fwDone = cancelled = timedOut = false;
+        completedChans = 0;
+        collectBudget = kCollectTimeoutMs;
+        frames = batches = mismatches = invalidCounts = 0;
+        targetLen = ssid && len <= sizeof(target) ? len : 0;
+        memset(target, 0, sizeof(target));
+        if (targetLen) memcpy(target, ssid, targetLen);
+        startBatch(now, send);
+        return true;
+    }
+
+    void finish() {
+        phase = Phase::Idle;
+        memset(target, 0, sizeof(target));
+        targetLen = 0;
+    }
+
+    // Called by the worker, never sleeps. One ticket covers all batches.
+    template<typename Cancel, typename Send>
+    bool advance(uint64_t now, bool abort, bool busy, Cancel cancel, Send send) {
         if (!active()) return false;
-        if (fwDone) {
-            phase = Phase::Idle;
-            return true;
+        if (abort && !timedOut) cancelled = true;
+        if (phase == Phase::Submit) {
+            if (cancelled || now < submitSince || now - submitSince >= kSubmitMs ||
+                now < start || now - start >= kSweepMs) {
+                if (!cancelled) { timedOut = true; ++submitTimeouts; }
+                finish();
+                return true;
+            }
+            if (now >= next) {
+                ++submitRetries;
+                if (!issue(now, send)) next = now + kRetryMs;
+            }
+            return false;
         }
         if (now < start || now - start >= kHardTimeoutMs) {
             if (!cancelled) timedOut = true;
-            if (now < start && phase != Phase::Settle) (void)cancel();
-            phase = Phase::Idle;
+            if (needsCancel()) (void)cancel();
+            finish();
             return true;
         }
-        if (collecting()) {
-            if (abort) {
-                cancelled = true;
-                phase = Phase::Cancel;
-                next = now;
-            } else if (now - start >= kCollectTimeoutMs) {
-                timedOut = true;
-                phase = Phase::Cancel;
-                next = now;
-            } else {
-                return false;
+        if (fwDone && phase != Phase::Home) {
+            if (cancelled || timedOut || completedChans == kOnlineChannelCount) {
+                finish();
+                return true;
             }
-        } else if (abort && !timedOut) {
-            cancelled = true;
+            phase = Phase::Home;
+            homeSince = now;
+            next = now + kHomeMs;
+        }
+        if (phase == Phase::Home) {
+            if (cancelled || now - start >= kSweepMs) {
+                timedOut = !cancelled;
+                finish();
+                return true;
+            }
+            if (now < next || (busy && now - homeSince < kBusyHomeMs)) return false;
+            startBatch(now, send);
+            return false;
+        }
+        if (collecting()) {
+            if (!cancelled && !due(now))
+                return false;
+            timedOut = !cancelled;
+            phase = Phase::Cancel;
+            next = now;
         }
         if (now < next) return false;
         if (phase == Phase::Cancel) {
@@ -206,7 +365,7 @@ struct Window {
             next = now + kSettleMs;
             return false;
         }
-        phase = Phase::Idle;
+        finish();
         return true;
     }
 };

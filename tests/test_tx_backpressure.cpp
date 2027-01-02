@@ -1,5 +1,9 @@
 // Host unit test for TX backpressure queue & network-switch state recovery in AeroMTK.
 #include <cassert>
+#include <mutex>
+#include <thread>
+#include <condition_variable>
+#include "WorkerState.hpp"
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -30,33 +34,54 @@ struct RzRingsBridge {
     dma::KernelDeviceIO fake;
     std::deque<Packet> data, wa, wm;
     std::vector<Packet> sent;
-    bool txFull = false, noisy = false, noisyData = false;
+    bool txFull = false, noisy = false, noisyData = false, failRuntime = false;
+    bool wakeOnPowerCtrl = false;
+    uint8_t wakeMac[6] = {};
     int failMcuAfter = -1;
     unsigned mcuCalls = 0;
     unsigned frees = 0;
     bool active() { return true; }
+    bool failed() const { return failRuntime; }
+    bool runtimeFailed() const { return failRuntime; }
+    uint32_t txMcuWmSubmitted() const { return 0; }
+    bool wmFetchedAtLastSubmit(uint32_t) const { return false; }
     auto& mcu() { return *this; }
     auto& rings() { return *this; }
     auto& io() { return fake; }
     template<typename A, typename B> bool initMacForScan(A&) { return true; }
     bool setUnicastDataRate(unsigned) { return true; }
-    bool submit(dma::KernelDeviceIO&, const void* raw, unsigned len, uint8_t = 0, bool = false) {
+    bool submit(dma::KernelDeviceIO&, const void* raw, unsigned len, uint8_t = 0, bool = false, bool = false) {
         if (txFull) return false;
         const auto* p = static_cast<const uint8_t*>(raw);
         sent.emplace_back(p, p + len);
         return true;
     }
+    bool flushTxDoorbell(dma::KernelDeviceIO&) { return true; }
     bool ingestTxFreeRecord(dma::KernelDeviceIO&, const void*, unsigned) {
         ++frees;
         txFull = false;
         return true;
     }
-    bool submitMcuCommand(dma::KernelDeviceIO&, bool, const void*, unsigned) {
+    bool submitMcuCommand(dma::KernelDeviceIO&, bool, const void* raw, unsigned len) {
         if (failMcuAfter >= 0 && static_cast<int>(mcuCalls) == failMcuAfter) {
             ++mcuCalls;
             return false;
         }
         ++mcuCalls;
+        if (wakeOnPowerCtrl && raw && len >= 48) {
+            const auto* p = static_cast<const uint8_t*>(raw);
+            if (p[34] == 0x04u && p[35] == 0x00u) { // kCmdUniPowerCtrl
+                Packet ack(36, 0);
+                ack[28] = 0x01u; ack[29] = p[39];
+                wm.push_back(std::move(ack));
+            } else if (p[36] == 0x8au && p[39] >= 3u) { // second GET_NIC_CAPAB after wake
+                Packet rep(54, 0);
+                rep[28] = 0xecu; rep[29] = p[39]; rep[36] = 1;
+                rep[40] = 7; rep[44] = 6;
+                memcpy(rep.data() + 48, wakeMac, 6);
+                wm.push_back(std::move(rep));
+            }
+        }
         return true;
     }
     bool pop(std::deque<Packet>& q, uint8_t* p, unsigned cap, uint32_t* n) {
@@ -77,6 +102,18 @@ struct RzRingsBridge {
             return true;
         }
         return pop(data, p, cap, n);
+    }
+    template <class Fn>
+    bool pollDirect(dma::KernelDeviceIO&, uint32_t maxFrames, Fn&& onFrame, uint32_t* out = nullptr) {
+        uint32_t n = 0;
+        while (!data.empty() && n < maxFrames) {
+            Packet pkt = std::move(data.front());
+            data.pop_front();
+            ++n;
+            if (!onFrame(pkt.data(), static_cast<uint32_t>(pkt.size()))) break;
+        }
+        if (out) *out = n;
+        return true;
     }
     bool pollBatch(dma::KernelDeviceIO&, uint8_t* out, uint32_t cap, uint32_t& used, uint64_t& count) {
         used = 0; count = 0;
@@ -157,6 +194,7 @@ static void testRecovery() {
     for (unsigned i = 0; i <= 7; ++i)
         assert(w.stalled(i*1000, true, 3855, 12762, 3911, 220+i*15) == (i == 7));
     for (int kind = 0; kind < 8; ++kind) {
+        if (kind == 6) continue; // Receive-only progress is checked separately.
         w = {};
         for (unsigned i = 0; i < 80; ++i) {
             const unsigned drops = kind == 0 ? 0 : kind == 1 ? (i ? 100 : 0) :
@@ -168,6 +206,56 @@ static void testRecovery() {
     w = {};
     for (unsigned i = 0; i < 20; ++i)
         assert(!w.stalled((i%6)*1000, true, 0, 0, 0, i*10));
+    // RX keeps moving, but TX and TX_FREE are both frozen. Require both
+    // 12 seconds and 64 persistent failures. A single burst is insufficient.
+    w = {};
+    for (unsigned i = 0; i <= 13; ++i)
+        assert(w.stalled(i*1000, true, 1, 20+i, 2, 5*i) == (i == 13));
+    assert(w.sawRx);
+    assert(!w.stalled(14000, true, 2, 37, 2, 70) && !w.tracking);
+    w = {};
+    for (unsigned i = 0; i < 100; ++i)
+        assert(!w.stalled(i*1000, true, 0, i, 0, i ? 100 : 0));
+    w = {};
+    for (unsigned i = 0; i < 30; ++i)
+        assert(!w.stalled(i*1000, true, 0, i, 0, i*2));
+    // A counter reset, TX_FREE progress or a power change breaks the window.
+    assert(!w.stalled(30000, true, 0, 30, 0, 0) && !w.tracking);
+    assert(!w.stalled(31000, true, 0, 31, 0, 100));
+    assert(!w.stalled(32000, true, 0, 32, 1, 101) && !w.tracking);
+    assert(!w.stalled(33000, true, 0, 33, 1, 102));
+    assert(!w.stalled(34000, false, 0, 34, 1, 103) && !w.tracking);
+    // Ordinary 32-bit wrap is still a small positive delta.
+    w = {};
+    for (unsigned i=0; i<=7; ++i)
+        assert(w.stalled(i*1000, true, 0, 0, 0, UINT32_MAX - 20u + i*5u) == (i == 7));
+    struct Retired {
+        bool complete = true, quarantine = false, safe = true;
+        const Retired& evidence() const { return *this; }
+        bool hardwareSafe() const { return safe; }
+        bool quarantined() const { return quarantine; }
+    } retired;
+    for (unsigned step=0; step<=7; ++step)
+        assert(canRetry(retired, false, step) == (step >= 4 && step <= 6));
+    assert(canRetry(retired, true, 0));
+    retired.quarantine = true;
+    assert(!canRetry(retired, true, 0) && !canRetry(retired, false, 5));
+    retired.quarantine = false; retired.complete = false;
+    assert(!canRetry(retired, true, 0));
+    retired.complete = true; retired.safe = false;
+    assert(!canRetry(retired, false, 4));
+    PowerRetry retry;
+    assert(!retry.arm(false, true, false) && !retry.arm(true, true, true));
+    assert(!retry.transition(true) && retry.arm(true, true, false));
+    assert(!retry.transition(true) && !retry.take(true, false));
+    assert(!retry.transition(false) && retry.transition(true));
+    assert(!retry.transition(false) && !retry.take(false, false));
+    assert(retry.transition(true) && retry.take(true, false));
+    assert(!retry.take(true, false) && !retry.arm(true, true, false));
+    retry = {};
+    assert(retry.arm(true, false, false) && retry.transition(true));
+    assert(!retry.take(true, true) && !retry.take(true, false));
+    puts("RX_LIVE_TX_STALL_AND_POWER_RETRY_PASS");
     Budget b;
     assert(b.take(50) && !b.take(49) && !b.take(60049) && b.take(60050));
     assert(b.take(120050) && !b.take(180050));
@@ -182,10 +270,12 @@ static void testRecovery() {
     };
     for (unsigned fail = 0; fail <= 6; ++fail) {
         Fake f{fail,0};
-        assert(restart(f,[&]{return f.pass();},[&]{return f.pass();}) == (fail == 0));
+        uint32_t step = 99;
+        assert(restart(f,[&]{return f.pass();},[&]{return f.pass();}, &step) == (fail == 0));
+        assert(step == fail);
         assert(f.step == (fail ? fail + (fail >= 4 ? 1 : 0) : 6));
     }
-    for (int mode = 0; mode < 4; ++mode) {
+    for (int mode = 0; mode < 5; ++mode) {
         Mt7922Core core;
         rz616::RzRingsBridge rb;
         volatile bool stopping = false;
@@ -196,12 +286,19 @@ static void testRecovery() {
         reply[40] = 7; reply[44] = 6;
         memcpy(reply.data()+48,hw,6);
         if (mode == 1) reply[53] ^= 1;
-        rb.wm.push_back(reply);
+        if (mode == 4) {
+            // Simulate first GET_NIC_CAPAB (seq=1) dropped after WFDMA reset:
+            // verifyWarmSession sends PowerCtrl(0) (seq=2) and retries GET_NIC_CAPAB (seq=3).
+            rb.wakeOnPowerCtrl = true;
+            memcpy(rb.wakeMac, hw, 6);
+        } else {
+            rb.wm.push_back(reply);
+        }
         rb.fake.fwState = mode == 2 ? 0 : 3;
         rb.noisy = mode == 3;
         gMs = 0;
-        assert(core.verifyWarmSession(hw) == (mode == 0));
-        if (rb.noisy) assert(gMs == 900);
+        assert(core.verifyWarmSession(hw) == (mode == 0 || mode == 4));
+        if (rb.noisy) assert(gMs > 0 && gMs <= 2400);
     }
     Mt7922Core core;
     for (unsigned i = 0; i < 256; ++i) assert(OnlineFixture::next(core) == (i%15)+1);
@@ -209,7 +306,59 @@ static void testRecovery() {
     puts("DATA_PATH_RECOVERY_TEST_PASS");
 }
 
+static void testWorkerExit() {
+    using airport_worker::State;
+    State w;
+    w.waitLocked([](void*) { assert(false); });
+    w.startLocked();
+    int sleeps = 0;
+    w.waitLocked([&](void* event) {
+        if (++sleeps == 3)
+            w.finishLocked([&](void* e) { assert(e == event); });
+    });
+    assert(sleeps == 3);
+    w.startLocked();
+    int tries = 0;
+    int pauses = 0;
+    // Gate contention may be retried. A callback returning busy must run once.
+    assert(w.run([&](bool& entered) {
+        entered = ++tries == 3;
+        return 1;
+    }, [&] { ++pauses; }, 1, -1) == 1);
+    assert(tries == 3 && pauses == 2);
+    assert(w.run([](bool&) { return 2; }, [] { assert(false); }, 1, -1) == 2);
+    assert(w.run([](bool&) { return 1; }, [&] { w.cancel(); }, 1, -1) == -1);
+    assert(w.run([](bool&) { assert(false); return 0; }, [] {}, 1, -1) == -1);
+    w.finishLocked([](void*) {});
+    for (int i = 0; i < 100; ++i) {
+        std::mutex lock;
+        std::condition_variable cv;
+        bool ready = false;
+        w.startLocked();
+        std::thread worker([&] {
+            std::unique_lock<std::mutex> guard(lock);
+            ready = true;
+            cv.notify_all();
+            if (i % 2) cv.wait(guard, [&] { return w.stopping(); });
+            w.finishLocked([&](void*) { cv.notify_all(); });
+        });
+        {
+            std::unique_lock<std::mutex> guard(lock);
+            cv.wait(guard, [&] { return ready; });
+            w.cancel();
+            cv.notify_all();
+            w.waitLocked([&](void*) {
+                assert(cv.wait_for(guard, std::chrono::seconds(2)) != std::cv_status::timeout);
+            });
+            assert(w.exited);
+        }
+        worker.join();
+    }
+    puts("WORKER_EXIT_TEST_PASS");
+}
+
 int main() {
+    testWorkerExit();
     testRecovery();
     using airport_tx::PendingFrame;
     using airport_tx::Result;
@@ -240,6 +389,17 @@ int main() {
         assert(pf.flush(300, submit) == Result::Dropped);  // >= 100 ms -> expired
         assert(!pf.active() && pf.expiredCount == 1);
 
+        unsigned probes = 0;
+        auto noCredit = [&](const uint8_t*, uint32_t) { ++probes; return false; };
+        assert(pf.submitOrDefer(350, raw, sizeof(raw), noCredit) == Result::Deferred);
+        assert(pf.flush(350, noCredit) == Result::Deferred);
+        for (int i = 0; i < 32; ++i) {
+            pf.noteTxFree();
+            assert(pf.flush(350, noCredit) == Result::Deferred);
+        }
+        assert(probes == 3 && pf.attempts == 2 && pf.firstMs == 350);
+        assert(pf.flush(351, noCredit) == Result::Deferred && probes == 4);
+        pf.clear();
         // Clock regression expires safely
         assert(pf.submitOrDefer(500, raw, sizeof(raw), submit) == Result::Deferred);
         assert(pf.flush(499, submit) == Result::Dropped);
@@ -277,6 +437,9 @@ int main() {
         const uint64_t pnAfterDefer = OnlineFixture::txPn(c);
         assert(pnAfterDefer == 2); // encrypted once
 
+        // The first retry fails and arms backoff. A TX_FREE in this same
+        // millisecond must wake the deferred frame without waiting for a tick.
+        assert(c.flushDeferredTx() == Result::Deferred);
         // Simulate WA TX_FREE record arriving during pollOnlineRx -> unlocks ring
         b.wa.push_back({0, 0, 0, 6 << 3});
         bool peerLeft = false;
@@ -389,6 +552,12 @@ int main() {
         gMs = 20000;
         assert(!OnlineFixture::runHandshake(c, 5000));
         assert(gMs - 20000 >= 5000 && gMs - 20000 <= 5020);
+        // Runtime ring fault aborts waitMgmtReply immediately (zero timeout stall)
+        b.failRuntime = true;
+        gMs = 30000;
+        assert(!OnlineFixture::waitMgmt(c, macA, bssid, 0xb0u, 1200));
+        assert(gMs == 30000);
+        b.failRuntime = false;
         b.noisyData = false;
     }
 

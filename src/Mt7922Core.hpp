@@ -90,9 +90,17 @@ public:
     uint32_t onlineScanDoneCount() const { return onlineScanDoneCount_; }
     uint32_t onlineScanCancelCount() const { return onlineScanCancelCount_; }
     uint32_t onlineScanTimeoutCount() const { return onlineScanTimeoutCount_; }
+    uint32_t lastScanEvtDiag() const { return lastScanEvtDiag_; }
+    uint32_t lastScanBatches() const { return window_.batches; }
+    uint32_t lastScanMismatches() const { return window_.mismatches; }
+    uint32_t lastScanInvalidCounts() const { return window_.invalidCounts; }
+    uint32_t lastScanDoneEvt() const { return lastScanDoneEvt_; }
+    uint32_t txBaActive() const { return txBaActive_ ? 1u : 0u; }
+    uint32_t txRateCode() const { return curRateCode_; }
     uint32_t probeAckCount() const { return linkWatch_.ackCount(); }
     uint32_t probeNoAckCount() const { return linkWatch_.noAckCount(); }
     uint32_t csaEventCount() const { return csaEvents_; }
+    uint32_t rxOversizeRecovered() const { return rxOversizeRecovered_; }
     const airport_phy::LivePhySnapshot& livePhy() const { return phyTracker_.snapshot(); }
     const Mt7922ScanAp& ap(uint32_t idx) const { return aps_[idx]; }
     bool associated() const { return associated_; }
@@ -130,8 +138,14 @@ public:
         uint32_t state = 0;
         uint8_t mac[6] = {};
         if (!expected || !readFwState(state) || (state & 7u) != 3u) return false;
-        // Firmware is already awake. Bound the station query while the old
-        // session is unavailable instead of retrying the whole boot handshake.
+        // Fast path: firmware is already awake and responsive on the rebuilt MCU ring.
+        if (queryMac(mac, 1, 900)) return memcmp(mac, expected, sizeof(mac)) == 0;
+        // After LPCTL fw_own -> drv_own + WFDMA reset, N9 firmware may require a
+        // bounded PowerCtrl(0) wake before answering GET_NIC_CAPAB.
+        if (isStopping() || rb_->runtimeFailed() || !readFwState(state) || (state & 7u) != 3u)
+            return false;
+        setDeepSleep(false, 500);
+        if (isStopping() || rb_->runtimeFailed()) return false;
         return queryMac(mac, 1, 900) && memcmp(mac, expected, sizeof(mac)) == 0;
     }
 
@@ -147,19 +161,68 @@ public:
     }
     bool beginOnlineScan(bool busy, const uint8_t* targetSsid = nullptr,
                          uint8_t targetSsidLen = 0, bool forceDirected = false) {
-        if (!associated_ || !rb_ || !rb_->active() || scanOutstanding_ || isStopping()) return false;
+        if (!associated_ || !rb_ || !rb_->active() || rb_->runtimeFailed() || scanOutstanding_ || isStopping()) return false;
         expireNeighbors();
-        const uint8_t scanSeq = nextSeq();
-        return window_.begin(scanMs(), busy, scanSeq, [&] {
-            return submitScanWithSeq(scanSeq, true, targetSsid, targetSsidLen);
-        }, forceDirected);
+        const bool started = window_.begin(scanMs(), busy, targetSsid, targetSsidLen,
+            [&](uint8_t seq, uint8_t first, const uint8_t* target, uint8_t len) {
+                return submitScanWithSeq(seq, true, target, len, first);
+            }, forceDirected);
+        if (started) {
+            lastScanEvtDiag_ = lastScanDoneEvt_ = 0;
+            scanTrace_ = {};
+        }
+        return started;
     }
+    bool scanCooling(uint64_t now) const { return window_.cooling(now); }
     bool onlineActive() const { return window_.active(); }
-    bool advanceOnlineScan(bool abort) {
+    // When the worker resumes across a deadline, a valid completion may
+    // already be queued. Drain one bounded RX pass before deciding to cancel.
+    bool scanNeedsFinalPoll() const {
+        if (!window_.collecting() || window_.fwDone || isStopping()) return false;
+        const auto now = scanMs();
+        return now >= window_.issued && now - window_.start < airport_scan::Window::kHardTimeoutMs &&
+               window_.due(now);
+    }
+    // Sweep-local, worker-owned metadata. Never retain frame contents.
+    struct ScanTrace {
+        uint32_t wm = 0, wa = 0, data = 0, candidates = 0, routed = 0;
+        uint32_t padded = 0, wmPreCancel = 0;
+        uint32_t rxEvents = 0, normalMcu = 0, badEventLen = 0, doneLen = 0;
+        uint32_t last = 0, lastMs = 0, done = 0, doneMs = 0, accepted = 0;
+    };
+    const ScanTrace& scanTrace() const { return scanTrace_; }
+    uint32_t scanDeadlineHits() const { return scanDeadlineHits_; }
+    uint32_t scanTxLimit() const {
+        return window_.collecting() && !window_.fwDone ? window_.txLimit(scanMs()) : 128u;
+    }
+    uint32_t scanSubmitRetries() const { return window_.submitRetries; }
+    uint32_t scanSubmitTimeouts() const { return window_.submitTimeouts; }
+    uint32_t scanAwayNotices() const { return window_.awayNotices; }
+    uint32_t scanReturnNotices() const { return window_.returnNotices; }
+    uint32_t scanBatchBudgetMs() const { return static_cast<uint32_t>(window_.collectBudget); }
+    uint32_t scanShortEvents() const { return scanShort_; }
+    uint32_t scanIdleEvents() const { return scanIdle_; }
+    uint32_t scanAbsenceEvents() const { return scanAbsence_; }
+    bool advanceOnlineScan(bool abort, bool busy = false) {
+        return advanceScanAfterCheck(scanMs(), abort, busy);
+    }
+    bool advanceScanAfterCheck(uint64_t checkedAt, bool abort, bool busy = false) {
         const uint64_t now = scanMs();
-        const bool done = window_.advance(now, abort, [&] {
+        // A deadline can pass between deciding whether to drain RX and
+        // advancing the state machine. Let the next pass check the ring
+        // before cancelling. Never defer an abort or the hard cutoff.
+        if (!abort && window_.collecting() && !window_.fwDone &&
+            checkedAt < now && !window_.due(checkedAt) && window_.due(now) &&
+            now - window_.start < airport_scan::Window::kHardTimeoutMs)
+            return false;
+        if (!rb_ || isStopping() || rb_->runtimeFailed()) return false;
+        const bool done = window_.advance(now, abort, busy || hasPendingTx(), [&] {
             airport_scan::CancelRequest req{window_.seq, 0, {0, 0}};
-            return sendCeCmd(0x0004001bu, &req, sizeof(req), true);
+            if (!sendCeCmd(kCmdCeCancelScan, &req, sizeof(req), true)) return false;
+            scanTrace_.wmPreCancel = rb_->mcu().wmFetchedAtLastSubmit(scanWmTicket_) ? 2u : 1u;
+            return true;
+        }, [&](uint8_t seq, uint8_t first, const uint8_t* target, uint8_t len) {
+            return submitScanWithSeq(seq, true, target, len, first);
         });
         if (done) {
             lastScanRxFrames_ = window_.frames;
@@ -196,15 +259,15 @@ public:
             uint8_t data[320];
         } cfg{};
         strlcpy(reinterpret_cast<char*>(cfg.data), "KeepFullPwr 1", sizeof(cfg.data));
-        (void)sendCeCmd(0x000400cau, &cfg, sizeof(cfg));
+        (void)sendCeCmd(kCmdCeCfg, &cfg, sizeof(cfg));
 
         // 2. MAC_INIT_CTRL (0x000046ed)
         uint8_t macEn[4] = {1, 0, 0, 0};
-        (void)sendCeCmd(0x000046edu, macEn, sizeof(macEn));
+        (void)sendCeCmd(kCmdExtMacInit, macEn, sizeof(macEn));
 
         // 3. EFUSE_BUFFER_MODE (0x000021ed)
         uint8_t eeReq[4] = {0, 1, 0, 0};
-        if (!sendCeCmd(0x000021edu, eeReq, sizeof(eeReq))) return false;
+        if (!sendCeCmd(kCmdExtEfuseMode, eeReq, sizeof(eeReq))) return false;
 
         // 4. SET_CHAN_DOMAIN (38 channels: 2.4G 1..13 + 5G 36..165)
         const auto& kChans = airport_scan::channels;
@@ -214,7 +277,7 @@ public:
         cdom[0] = '0'; cdom[1] = '0'; cdom[5] = 3;
         cdom[8] = kN2; cdom[9] = kN5;
         for (uint32_t i = 0; i < 38; ++i) cdom[12 + i * 8] = kChans[i];
-        (void)sendCeCmd(0x0004000fu, cdom, sizeof(cdom));
+        (void)sendCeCmd(kCmdCeChanDomain, cdom, sizeof(cdom));
 
         // 4b. SET_RATE_TX_POWER (0x0004005d)
         for (uint32_t idx = 0; idx < 38;) {
@@ -232,31 +295,18 @@ public:
                 memset(sku + 1, is5g ? 0x20 : 0x28, 161);
             }
             if (isStopping()) return false;
-            if (!sendCeCmd(0x0004005du, auxBuf_, 44u + n * 162u)) return false;
+            if (!sendCeCmd(kCmdCeTxPower, auxBuf_, 44u + n * 162u)) return false;
             idx += n;
         }
 
         // 5. DEV_INFO (teardown+re-add on MAC change), BSS_INFO, EDCA, SNIFFER
         if (!syncDevInfoMac(mac)) return false;
 
-        struct __attribute__((packed)) BssBasic {
-            uint16_t tag, len;
-            uint8_t active, omacIdx, hwBssIdx, bandIdx;
-            uint32_t connType;
-            uint8_t connState, wmmIdx, bssid[6];
-            uint16_t bmcTxWlanIdx, bcnInterval;
-            uint8_t dtimPeriod, phymode;
-            uint16_t staIdx, nonhtBasicPhy;
-            uint8_t phymodeExt, pad1;
-        };
-        struct __attribute__((packed)) BssInfoReq {
-            uint8_t bssIdx, pad[3];
-            BssBasic basic;
-        } bssInfo{};
+        BssInfoBasicReq bssInfo{};
         bssInfo.basic.tag = 0; bssInfo.basic.len = 32; bssInfo.basic.active = 1;
         bssInfo.basic.connType = 0x00010001u; bssInfo.basic.connState = 1;
         bssInfo.basic.bmcTxWlanIdx = 19; bssInfo.basic.staIdx = 19;
-        if (sendUniCmd(0x00020002u, 7, &bssInfo, sizeof(bssInfo))) bssActive_ = true;
+        if (sendUniCmd(kCmdUniBssInfo, 7, &bssInfo, sizeof(bssInfo))) bssActive_ = true;
 
         struct __attribute__((packed)) EdcaE {
             uint16_t cwMin, cwMax, txop, aifs;
@@ -269,15 +319,11 @@ public:
         for (int ac = 0; ac < 4; ++ac) {
             txReq.edca[ac].aifs = 2; txReq.edca[ac].cwMin = 5; txReq.edca[ac].cwMax = 10;
         }
-        (void)sendCeCmd(0x0004001du, &txReq, sizeof(txReq));
+        (void)sendCeCmd(kCmdCeEdca, &txReq, sizeof(txReq));
 
-        struct __attribute__((packed)) SnifferReq {
-            uint8_t bandIdx, pad[3];
-            uint16_t tag, len;
-            uint8_t enable, pad2[3];
-        } sniffer{};
+        SnifferModeReq sniffer{};
         sniffer.tag = 0; sniffer.len = 8; sniffer.enable = 0;
-        (void)sendUniCmd(0x00020024u, 7, &sniffer, sizeof(sniffer));
+        (void)sendUniCmd(kCmdUniSniffer, 7, &sniffer, sizeof(sniffer));
         IOSleep(80);
 
         // 6. START_HW_SCAN (0x00040003) with 32 primary + 6 ext channels
@@ -292,7 +338,7 @@ public:
         bool fwDone = false;
         lastScanChans_ = 0;
         const uint64_t started = scanMs();
-        while (!isStopping() && !fwDone && scanMs() - started < 3200 && current()) {
+        while (!isStopping() && !fwDone && !rb_->runtimeFailed() && scanMs() - started < 3200 && current()) {
             bool gotAny = false;
             for (int b = 0; b < 16; ++b) {
                 uint32_t rxLen = 0;
@@ -317,7 +363,7 @@ public:
             }
             for (int b = 0; b < 4 && !fwDone; ++b) {
                 uint32_t wmLen = 0;
-                if (!rb_->mcu().pollMcuEvent(rb_->io(), false, rxBuf_, sizeof(rxBuf_), &wmLen) || wmLen == 0)
+                if (!pollControl(false, rxBuf_, sizeof(rxBuf_), &wmLen) || wmLen == 0)
                     break;
                 gotAny = true;
                 if (wmLen >= 42u && rxBuf_[28] == 0x0du && (rxBuf_[36] == 0 || rxBuf_[36] == scanSeq)) {
@@ -371,11 +417,20 @@ public:
         if (target.ch == 0) return false;
         const bool useWpa2 = (key && keyLen > 0);
         if (useWpa2) {
-            if (!target.wpa2 || (target.groupCipher != 4u && target.groupCipher != 2u)) return false;
+            if (!target.wpa2 || (target.groupCipher != 4u && target.groupCipher != 2u)) {
+                IOLog("AeroMTK: unsupported security (only Open & WPA2-Personal CCMP/TKIP supported) ch=%u prot=%u wpa2=%u grp=%u\n",
+                      target.ch, target.protectedBss ? 1u : 0u, target.wpa2 ? 1u : 0u, target.groupCipher);
+                return false;
+            }
             if (keyLen == 32u && (keyType == 6u || keyType == 7u)) return true;
             return kwpa2_valid_passphrase(key, keyLen);
         }
-        return !target.wpa2 && !target.protectedBss && !(target.capInfo & 0x0010u);
+        if (target.wpa2 || target.protectedBss || (target.capInfo & 0x0010u)) {
+            IOLog("AeroMTK: refusing unkeyed join to protected BSS ch=%u prot=%u wpa2=%u\n",
+                  target.ch, target.protectedBss ? 1u : 0u, target.wpa2 ? 1u : 0u);
+            return false;
+        }
+        return true;
     }
 
     bool isSameAssociation(const Mt7922ScanAp& target, const uint8_t* key, uint32_t keyLen, uint32_t keyType,
@@ -436,13 +491,9 @@ public:
         phyTracker_.clear();
 
         // 0. Enable sniffer so management replies arrive reliably
-        struct __attribute__((packed)) SnifferReq {
-            uint8_t bandIdx, pad[3];
-            uint16_t tag, len;
-            uint8_t enable, pad2[3];
-        } sn{};
+        SnifferModeReq sn{};
         sn.tag = 0; sn.len = 8; sn.enable = 1;
-        (void)sendUniCmd(0x00020024u, 7, &sn, sizeof(sn));
+        (void)sendUniCmd(kCmdUniSniffer, 7, &sn, sizeof(sn));
         IOSleep(40);
 
         // 1. SET_RX_PATH + CHANNEL_SWITCH + initMacForScan
@@ -455,29 +506,16 @@ public:
         } ci{};
         ci.controlCh = ch; ci.centerCh = ch;
         ci.txStreams = 2; ci.rxStreams = 0x03; ci.channelBand = band;
-        if (!sendCeCmd(0x00004eedu, &ci, sizeof(ci))) return false;
+        if (!sendCeCmd(kCmdExtSetRxPath, &ci, sizeof(ci))) return false;
         ci.rxStreams = 2;
-        if (!sendCeCmd(0x000008edu, &ci, sizeof(ci))) return false;
+        if (!sendCeCmd(kCmdExtChanSwitch, &ci, sizeof(ci))) return false;
         if (!rb_->mcu().initMacForScan<rz616::dma::KernelDeviceIO, rz616::KernelStopDelay>(rb_->io()))
             return false;
 
         // 2. DEV_INFO (teardown old OMAC before re-activating on MAC change) + BSS_INFO + RLM
         if (!syncDevInfoMac(mac)) return false;
 
-        struct __attribute__((packed)) BssBasic {
-            uint16_t tag, len;
-            uint8_t active, omacIdx, hwBssIdx, bandIdx;
-            uint32_t connType;
-            uint8_t connState, wmmIdx, bssid[6];
-            uint16_t bmcTxWlanIdx, bcnInterval;
-            uint8_t dtimPeriod, phymode;
-            uint16_t staIdx, nonhtBasicPhy;
-            uint8_t phymodeExt, pad1;
-        };
-        struct __attribute__((packed)) BssInfoReq {
-            uint8_t bssIdx, pad[3];
-            BssBasic basic;
-        } bi{};
+        BssInfoBasicReq bi{};
         bi.basic.tag = 0; bi.basic.len = 32; bi.basic.active = 1;
         bi.basic.connType = 0x00010001u; bi.basic.connState = 0;
         memcpy(bi.basic.bssid, target.bssid, 6);
@@ -485,7 +523,7 @@ public:
         bi.basic.bcnInterval = 100; bi.basic.dtimPeriod = 2;
         bi.basic.phymode = (band == 0) ? 0x06u : 0x11u;
         bi.basic.nonhtBasicPhy = (band == 0) ? 0x0003u : 0x0008u;
-        if (!sendUniCmd(0x00020002u, 7, &bi, sizeof(bi))) return false;
+        if (!sendUniCmd(kCmdUniBssInfo, 7, &bi, sizeof(bi))) return false;
         bssActive_ = true;
 
         struct __attribute__((packed)) BssRlmReq {
@@ -497,7 +535,7 @@ public:
         rlm.tag = 2; rlm.len = static_cast<uint16_t>(sizeof(rlm) - 4);
         rlm.controlCh = ch; rlm.centerCh = ch;
         rlm.txStreams = 2; rlm.rxStreams = 0x03; rlm.shortSt = 1; rlm.band = band;
-        if (!sendUniCmd(0x00020002u, 7, &rlm, sizeof(rlm))) return false;
+        if (!sendUniCmd(kCmdUniBssInfo, 7, &rlm, sizeof(rlm))) return false;
         IOSleep(40);
 
         // 3. Open 802.11 Authentication
@@ -660,6 +698,7 @@ public:
         curAp_.rssi = static_cast<int8_t>(signal);
         memcpy(curStaMac_, mac, 6);
         curAid_ = aid;
+        curPhyHe_ = phy.he;
         associated_ = true;
         resetSeqDedup();
         rssiTracker_.reset(signal);
@@ -694,13 +733,14 @@ public:
               phy.he ? 1u : 0u, useWpa2 ? 1u : 0u, hwCryptoMode(), signal, rate.mbps,
               staRecActive_ ? 1u : 0u, qosActive_ ? 1u : 0u);
 
-        // Initiate TX BlockAck (ADDBA Req) on TID=0 and arm bounded retry in case AP drops it
+        // Initiate TX BlockAck (ADDBA Req) on TID=0 (256-window for HE, 64 for HT/VHT)
+        // and arm bounded retry in case AP drops it
         txBaDialogToken_ = 1u;
         txBaRetries_ = 0u;
         txBaNextReqMs_ = scanMs() + 5000ULL;
         if (staRecActive_ && qosActive_ && rate.code == NativeRate::kAutoRateWcid1) {
             uint8_t addbaReq[33];
-            buildAddbaReq(addbaReq, curAp_.bssid, mac, txBaDialogToken_, 0u, 64u);
+            buildAddbaReq(addbaReq, curAp_.bssid, mac, txBaDialogToken_, 0u, maxBaWin());
             (void)rb_->rings().submit(rb_->io(), addbaReq, sizeof(addbaReq));
         }
         wpaGuard.w = nullptr;
@@ -721,12 +761,12 @@ public:
             return;
         }
         if (window_.active()) {
-            if (!window_.fwDone && window_.phase != airport_scan::Window::Phase::Settle) {
+            if (window_.needsCancel()) {
                 airport_scan::CancelRequest req{window_.seq, 0, {0, 0}};
                 (void)sendCeCmd(0x0004001bu, &req, sizeof(req), true);
             }
-            if (!window_.fwDone) ++onlineScanCancelCount_;
-            window_.phase = airport_scan::Window::Phase::Idle;
+            ++onlineScanCancelCount_;
+            window_.finish();
         }
         clearHwKeys(curAp_.bssid);
         (void)setRateCode(0x4bu);
@@ -744,6 +784,7 @@ public:
             IOSleep(1);
         }
         associated_ = false;
+        curPhyHe_ = false;
         hwCrypto_.reset();
         bmcStaRecActive_ = false;
         curAid_ = 0;
@@ -841,17 +882,22 @@ public:
         ++txBaRetries_;
         txBaNextReqMs_ = now + 10000ULL;
         uint8_t addbaReq[33];
-        buildAddbaReq(addbaReq, curAp_.bssid, mac, txBaDialogToken_, 0u, 64u);
+        buildAddbaReq(addbaReq, curAp_.bssid, mac, txBaDialogToken_, 0u, maxBaWin());
         (void)rb_->rings().submit(rb_->io(), addbaReq, sizeof(addbaReq));
     }
 
-    airport_tx::Result flushDeferredTx() {
+    void flushTxDoorbell() {
+        if (!rb_ || !rb_->active()) return;
+        (void)rb_->rings().flushTxDoorbell(rb_->io());
+    }
+
+    airport_tx::Result flushDeferredTx(bool deferDoorbell = false) {
         if (!associated_ || !rb_ || !rb_->active()) {
             txPending_.clear();
             return airport_tx::Result::Idle;
         }
         return txPending_.flushEx(scanMs(), [&](const uint8_t* frame, uint32_t len, bool hwEnc) {
-            const bool ok = submitFrame(frame, len, hwEnc);
+            const bool ok = submitFrame(frame, len, hwEnc, deferDoorbell);
             if (ok && hwEnc) hwCrypto_.onHwTxOk();
             return ok;
         });
@@ -859,7 +905,8 @@ public:
 
     // Encapsulates an Ethernet frame stored at (bufWithHeadroom + kTxHeadroom) into an
     // 802.11 + LLC/SNAP frame in-place without copying the payload bytes.
-    airport_tx::Result transmitEthernetInPlace(const uint8_t mac[6], uint8_t* bufWithHeadroom, uint32_t ethLen) {
+    airport_tx::Result transmitEthernetInPlace(const uint8_t mac[6], uint8_t* bufWithHeadroom, uint32_t ethLen,
+                                               bool deferDoorbell = false) {
         if (!associated_ || !rb_ || !rb_->active() || !bufWithHeadroom || ethLen < 14u || txPending_.active()) {
             ++txDropSubmitInvalid_;
             return airport_tx::Result::Dropped;
@@ -910,7 +957,7 @@ public:
         }
         const auto res = txPending_.submitOrDeferEx(scanMs(), wire, wireLen, useHwEnc,
                                                     [&](const uint8_t* frame, uint32_t len, bool hwEnc) {
-            const bool ok = submitFrame(frame, len, hwEnc);
+            const bool ok = submitFrame(frame, len, hwEnc, deferDoorbell);
             if (ok && hwEnc) hwCrypto_.onHwTxOk();
             return ok;
         });
@@ -932,84 +979,229 @@ public:
         return transmitEthernetOrDefer(mac, eth, ethLen) == airport_tx::Result::Sent;
     }
 
-    // Drain online RX from both Data RX ring (batched to cut PCIe MMIO reads up to 16x)
-    // and WA ring. Returns true if any frame was processed.
-    bool pollOnlineRx(const uint8_t mac[6], EthDeliverFn deliver, void* ctx, bool& peerLeftOut) {
+    // Fast WA ring drain to recycle TX_FREE tokens immediately when TX hits backpressure.
+    bool pollWaOnline(const uint8_t mac[6], EthDeliverFn deliver, void* ctx, bool& peerLeftOut) {
         peerLeftOut = false;
         if (!associated_ || !rb_ || !rb_->active()) return false;
         bool didWork = false;
-        // Ring 0: Data RX via pollBatch (samples TX/RX DIDX once per up to 16 frames)
-        for (int batchRound = 0; batchRound < 4 && associated_ && !isStopping(); ++batchRound) {
-            uint32_t used = 0;
-            uint64_t count = 0;
-            if (!rb_->rings().pollBatch(rb_->io(), rxBatchBuf_, sizeof(rxBatchBuf_), used, count) || count == 0)
-                break;
-            if (!rz616::batch::validate(rxBatchBuf_, used, count, 1u, rz616::batch::RxLimit))
-                break;
-            didWork = true;
-            size_t pos = 0;
-            for (uint64_t i = 0; i < count && associated_ && !isStopping(); ++i) {
-                const uint32_t rxLen = rz616::batch::length(rxBatchBuf_ + pos);
-                pos += rz616::batch::Header;
-                if (processOnlineRxFrame(0, rxBatchBuf_ + pos, rxLen, mac, deliver, ctx, peerLeftOut))
-                    return true;
-                pos += rxLen;
-            }
-        }
-        // Ring 1: WA RX (TX_FREE recycling + MCU events + fallback mgmt/data)
-        for (int burst = 0; burst < 64 && associated_ && !isStopping(); ++burst) {
+        // Bound by raw descriptors, not just delivered packets. Dense
+        // TX_FREE runs must not monopolize the worker while scanning.
+        uint32_t budget = window_.active() ? 64u : 128u;
+        const uint32_t before = txFreeConsumed_;
+        while (budget && associated_ && !isStopping()) {
             uint32_t rxLen = 0;
-            if (!pollWaSkipTxFree(rxBuf_, sizeof(rxBuf_), rxLen) || rxLen == 0) break;
+            if (!pollWaSkipTxFree(rxBuf_, sizeof(rxBuf_), rxLen, &budget) || rxLen == 0) break;
             didWork = true;
             if (processOnlineRxFrame(1, rxBuf_, rxLen, mac, deliver, ctx, peerLeftOut))
                 return true;
         }
-        // Drain unsolicited WM MCU events (ring 0) so the WM ring never overflows
-        // during long sessions and MCU_EVENT_SCAN_DONE (0x0d) completes immediately.
-        for (int b = 0; b < 16 && associated_ && !isStopping(); ++b) {
-            uint32_t wmLen = 0;
-            if (!rb_->mcu().pollMcuEvent(rb_->io(), false, rxBuf_, sizeof(rxBuf_), &wmLen) || wmLen == 0)
-                break;
-            didWork = true;
-            if (wmLen >= 42u && rxBuf_[28] == 0x0du) {
-                if (window_.active()) {
-                    IOLog("AeroMTK: online scan_done ring=wm seq=%u want=%u chans=%u\n",
-                          rxBuf_[36], window_.seq, rxBuf_[40]);
-                }
-                window_.markFirmwareDone(rxBuf_[36], rxBuf_[40]);
+        return didWork || txFreeConsumed_ != before;
+    }
+
+    // In a scan, service the small WM ring first and check WA after a
+    // short data burst. At collection expiry allow a single complete data
+    // ring traversal, even if an event is behind a burst of ordinary frames.
+    bool pollOnlineRx(const uint8_t mac[6], EthDeliverFn deliver, void* ctx, bool& peerLeftOut) {
+        peerLeftOut = false;
+        if (!associated_ || !rb_ || !rb_->active() || isStopping()) return false;
+        const bool pending = window_.collecting() && !window_.fwDone;
+        const bool finalPoll = pending && scanNeedsFinalPoll();
+        bool didWork = false;
+        auto drainWm = [&] {
+            for (int i = 0; i < 16 && associated_ && !isStopping(); ++i) {
+                uint32_t len = 0;
+                if (!pollControl(false, rxBuf_, sizeof(rxBuf_), &len) || !len)
+                    break;
+                didWork = true;
+                (void)observeScanEvent(1u, rxBuf_, len);
             }
+        };
+        auto drainWa = [&] {
+            if (pollWaOnline(mac, deliver, ctx, peerLeftOut)) didWork = true;
+        };
+        if (pending) drainWm();
+        // Keep the non-scanning 2 x 64 fast path. A short first burst
+        // advances TX_FREE and scan event handling under RX saturation.
+        uint32_t remaining = finalPoll ? 256u : 128u;
+        bool checkWa = pending;
+        while (remaining && associated_ && !isStopping() && !peerLeftOut) {
+            const uint32_t cap = checkWa ? 32u : 64u;
+            const uint32_t limit = remaining < cap ? remaining : cap;
+            uint32_t processed = 0;
+            const bool ok = rb_->rings().pollDirect(rb_->io(), limit,
+                [&](const uint8_t* pkt, uint32_t rxLen) -> bool {
+                    traceRx(3u, pkt, rxLen);
+                    if (rxLen > rz616::batch::RxLimit) ++rxOversizeRecovered_;
+                    didWork = true;
+                    if (processOnlineRxFrame(0, pkt, rxLen, mac, deliver, ctx, peerLeftOut))
+                        return false;
+                    return associated_ && !isStopping();
+                }, &processed);
+            if (peerLeftOut || isStopping() || !associated_) return didWork;
+            if (checkWa) {
+                checkWa = false;
+                drainWa();
+                if (peerLeftOut) return true;
+            }
+            if (!ok || processed != limit) break;
+            remaining -= limit;
+            if (finalPoll && window_.fwDone) break;
         }
+        if (peerLeftOut || isStopping() || !associated_) return didWork;
+        if (!pending || (finalPoll && !window_.fwDone)) {
+            drainWa();
+            if (!peerLeftOut) drainWm();
+        }
+        if (finalPoll && window_.fwDone) ++scanDeadlineHits_;
         return didWork;
     }
 
 private:
+    // CONNAC2 RXD0 bits 31:27 identify RX_EVENT. Bits 19:16 == 1
+    // select a normal MCU frame, even if its bytes resemble an event.
+    static bool normalMcuFrame(const uint8_t* p) {
+        return (p[3] >> 3) == 7u && (p[2] & 15u) == 1u;
+    }
+    static bool nativeScanEvent(const uint8_t* p, uint32_t n) {
+        if (n < 40u || (p[3] >> 3) != 7u || normalMcuFrame(p)) return false;
+        const uint32_t bytes = 24u + rdLe16(p + 24);
+        if (bytes > n || bytes < 40u) return false;
+        if (bytes != n) {
+            // Only accept word padding corroborated by both wire lengths.
+            if (rdLe16(p) != bytes || ((bytes + 3u) & ~3u) != n) return false;
+            for (uint32_t i = bytes; i < n; ++i) if (p[i]) return false;
+        }
+        return (p[28] == kEvtScanDone && bytes >= 42u) || p[28] == 0x11u;
+    }
+    // Compatibility path for other WA descriptors.
+    static bool waControlKind(uint32_t kind) {
+        return kind != 0 && kind != 2 && kind != 6 && kind != 7 && kind != 8;
+    }
+    static bool scanEnvelope(const uint8_t* p, uint32_t n, bool wa) {
+        if (n < 32u) return false;
+        if ((p[3] >> 3) == 7u) return nativeScanEvent(p, n);
+        if (p[26] != 0) return false;
+        if (p[27] == 0xe0u) return true;
+        if (p[27] != 0 || (uint32_t(p[24]) | (uint32_t(p[25]) << 8)) != n - 24u)
+            return false;
+        const uint32_t kind = p[3] >> 3;
+        if (wa ? !waControlKind(kind) : kind != 4u) return false;
+        return (p[28] == kEvtScanDone && n >= 42u) ||
+               (wa && p[28] == 0x11u && n >= 40u);
+    }
+    void traceRx(uint8_t source, const uint8_t* p, uint32_t n) {
+        if (!window_.active()) return;
+        auto& t = scanTrace_;
+        if (source == 1) ++t.wm;
+        else if (source == 2) ++t.wa;
+        else ++t.data;
+        if (n < 4u) return;
+        const uint32_t kind = p[3] >> 3;
+        if (kind == 7u) {
+            if (normalMcuFrame(p)) { ++t.normalMcu; return; }
+            ++t.rxEvents;
+        }
+        if (n < 29u) return;
+        const bool tagged = p[26] == 0 && p[27] == 0xe0u;
+        // Mixed rings carry ordinary data and TX_FREE. Do not log arbitrary
+        // bytes from a frame, or read a clock for every data packet.
+        if (source != 1 && kind != 7u && kind != 4u && !(source == 2 && waControlKind(kind)) &&
+            (!tagged || kind == 6u)) return;
+        if (p[28] != kEvtScanDone && p[28] != 0x11u && p[28] != 0x23u) return;
+        if (kind == 7u && p[28] != 0x23u) {
+            if (!nativeScanEvent(p, n)) ++t.badEventLen;
+            else if (rdLe16(p + 24) != n - 24u) ++t.padded;
+        }
+        const uint32_t header = (uint32_t(source) << 24) | (kind << 19) |
+            (uint32_t(tagged) << 18) | (uint32_t(p[28]) << 12) | (n > 4095u ? 4095u : n);
+        const uint64_t now = scanMs();
+        t.last = header;
+        t.lastMs = now >= window_.start ? uint32_t(now - window_.start) : 0;
+        if (p[28] == kEvtScanDone) {
+            ++t.candidates;
+            t.doneLen = kind == 7u ? rdLe16(p + 24) : 0u;
+            t.done = header;
+            t.doneMs = t.lastMs;
+        }
+    }
+    bool pollControl(bool wa, uint8_t* buf, uint32_t cap, uint32_t* n) {
+        const bool ok = rb_->mcu().pollMcuEvent(rb_->io(), wa, buf, cap, n);
+        if (ok && *n && *n <= cap) traceRx(wa ? 2u : 1u, buf, *n);
+        return ok;
+    }
+
+    // WM is dedicated to MCU events. WA and data also carry 802.11 frames.
+    // Record the last completion separately: later BSS events can overwrite
+    // the general diagnostic before the next metrics snapshot.
+    bool observeScanEvent(uint8_t source, const uint8_t* p, uint32_t n) {
+        if (n < 32u) return false;
+        if ((p[3] >> 3) == 7u && !nativeScanEvent(p, n)) return false;
+        const bool completion = p[28] == kEvtScanDone;
+        if (completion && n < 42u) ++scanShort_;
+        if (completion && n >= 42u && !window_.active()) ++scanIdle_;
+        if (window_.active()) {
+            if (p[28] == 0x11u) {
+                ++scanAbsence_;
+                // Only the device's BSS 0 on a control ring can change timing.
+                if (source != 3u && n >= 40u && p[36] == 0u && p[37] <= 1u &&
+                    scanEnvelope(p, n, source == 2u))
+                    window_.noteBssState(scanMs(), p[37] != 0u);
+            }
+            // Only export sequence and channel fields of scan completions.
+            const uint8_t seq = completion && n >= 37u ? p[36] : 0u;
+            const uint8_t count = completion && n >= 41u ? p[40] : 0u;
+            lastScanEvtDiag_ = (static_cast<uint32_t>(source) << 24) |
+                               (static_cast<uint32_t>(p[28]) << 16) |
+                               (static_cast<uint32_t>(seq) << 8) | count;
+            if (completion && n >= 42u) {
+                lastScanDoneEvt_ = lastScanEvtDiag_;
+                ++scanTrace_.routed;
+                const bool pending = window_.collecting() && !window_.fwDone;
+                window_.markFirmwareDone(seq, count);
+                if (pending && window_.fwDone) ++scanTrace_.accepted;
+            }
+        }
+        return completion;
+    }
+
     // Processes one raw MT7922 RX descriptor record. Returns true iff peerLeftOut triggered.
     bool processOnlineRxFrame(int ring, const uint8_t* pkt, uint32_t rxLen,
                               const uint8_t mac[6], EthDeliverFn deliver, void* ctx,
                               bool& peerLeftOut) {
         if (!pkt || rxLen < 4u) return false;
         const uint32_t kind = rdLe32(pkt) >> 27;
+        // Never feed a firmware event to the 802.11 parser. A flag-1
+        // frame instead proceeds directly to the ordinary data path.
+        if (kind == 7u && !normalMcuFrame(pkt)) {
+            (void)observeScanEvent(ring == 1 ? 2u : 3u, pkt, rxLen);
+            return false;
+        }
+        // Check a framed WA completion before the TX status fast path.
+        // Require a full CONNAC2 envelope and a consistent MCU payload length.
+        if (ring == 1 && kind == 0u && rxLen >= 42u && pkt[26] == 0 &&
+            pkt[27] == 0xe0u && pkt[28] == kEvtScanDone &&
+            (static_cast<uint32_t>(pkt[24]) | (static_cast<uint32_t>(pkt[25]) << 8)) == rxLen - 24u) {
+            (void)observeScanEvent(2u, pkt, rxLen);
+            return false;
+        }
         if (kind == 0u) {
             linkWatch_.onTxs(pkt, rxLen, scanMs());
             return false;
         }
-        if (ring == 1) {
+        if (kind != 7u && (ring == 1 || kind != 2u)) {
             // MT7922 CONNAC2 MCU_EVENT_SCAN_DONE (eid=0x0d) arrives on WA ring
-            // with pkt_type_id=0xe000 (kind=7/8 or non-2). Detect it BEFORE
-            // filtering by kind so online split-scans complete immediately.
-            const bool isMcuScanDone = (rxLen >= 42u && pkt[28] == 0x0du) &&
-                ((pkt[26] == 0x00u && pkt[27] == 0xe0u) ||
-                 (kind != 2u && kind != 7u && kind != 8u) ||
-                 (kind != 2u && rxdFrameOffset(pkt, rxLen) == 0u));
-            if (isMcuScanDone) {
-                if (window_.active()) {
-                    IOLog("AeroMTK: online scan_done ring=wa kind=%u seq=%u want=%u chans=%u\n",
-                          kind, pkt[36], window_.seq, pkt[40]);
-                }
-                window_.markFirmwareDone(pkt[36], pkt[40]);
-                return false;
-            }
-            if (kind != 2u && kind != 7u && kind != 8u) return false;
+            // (or non-data MCU packet) with pkt_type_id=0xe000. Detect it BEFORE
+            // filtering by kind so each command can complete immediately.
+            const bool framed = scanEnvelope(pkt, rxLen, ring == 1);
+            // The broad WA fallback below must never bypass validation.
+            if (rxLen >= 29u && pkt[28] == kEvtScanDone && !framed &&
+                (kind == 4u || (ring == 1 && waControlKind(kind)))) return false;
+            const bool isMcuPkt = (rxLen >= 32u) &&
+                (framed || (pkt[28] != kEvtScanDone && pkt[28] != 0x11u &&
+                 ring == 1 && kind != 2u &&
+                 (kind != 8u || rxdFrameOffset(pkt, rxLen) == 0u)));
+            if (isMcuPkt && observeScanEvent(ring == 1 ? 2u : 3u, pkt, rxLen)) return false;
+            if (ring == 1 && kind != 2u && kind != 7u && kind != 8u) return false;
         }
         if (kind != 2u && kind != 7u && kind != 8u) return false;
         if (rxLen >= 24u && wpa2_.stage == KWPA2_READY) {
@@ -1077,12 +1269,13 @@ private:
             return true;
         }
 
-        // Bidirectional ADDBA / DELBA
+        // Bidirectional ADDBA / DELBA (up to 256-window for Wi-Fi 6 HE, 64 for HT/VHT)
         if (staRecActive_) {
             AddbaAction ba{};
             if (parseAddbaAction(f, flen, curAp_.bssid, mac, ba)) {
+                const uint16_t capWin = maxBaWin();
                 if (ba.action == 0u) {
-                    const uint16_t win = (ba.winsize == 0u || ba.winsize > 64u) ? 64u : ba.winsize;
+                    const uint16_t win = (ba.winsize == 0u || ba.winsize > capWin) ? capWin : ba.winsize;
                     if (updateStaRecBa(ba.tid, ba.ssn, win, true, false)) {
                         uint8_t resp[33];
                         buildAddbaResp(resp, curAp_.bssid, mac, ba.token, 0u, ba.tid, win);
@@ -1090,7 +1283,7 @@ private:
                     }
                 } else if (ba.action == 1u && ba.tid == 0u) {
                     if (ba.status == 0u) {
-                        const uint16_t win = (ba.winsize == 0u || ba.winsize > 64u) ? 64u : ba.winsize;
+                        const uint16_t win = (ba.winsize == 0u || ba.winsize > capWin) ? capWin : ba.winsize;
                         if (updateStaRecBa(0u, 0u, win, true, true)) {
                             (void)setRateCode(NativeRate::kAutoRateWcid1Ba);
                             txBaActive_ = true;
@@ -1235,6 +1428,53 @@ private:
         if (deliver) deliver(ctx, ethOutBuf_, static_cast<uint32_t>(14u + plen));
         return false;
     }
+    // Centralized MT7922 CONNAC2 MCU command / event IDs
+    static constexpr uint32_t kCmdUniDevInfo    = 0x00020001u;
+    static constexpr uint32_t kCmdUniBssInfo    = 0x00020002u;
+    static constexpr uint32_t kCmdUniStaRec     = 0x00020003u;
+    static constexpr uint32_t kCmdUniPowerCtrl  = 0x00020004u;
+    static constexpr uint32_t kCmdUniSniffer    = 0x00020024u;
+    static constexpr uint32_t kCmdCeStartScan   = 0x00040003u;
+    static constexpr uint32_t kCmdCeChanDomain  = 0x0004000fu;
+    static constexpr uint32_t kCmdCeCancelScan  = 0x0004001bu;
+    static constexpr uint32_t kCmdCeEdca        = 0x0004001du;
+    static constexpr uint32_t kCmdCeTxPower     = 0x0004005du;
+    static constexpr uint32_t kCmdCeCfg         = 0x000400cau;
+    static constexpr uint32_t kCmdExtChanSwitch = 0x000008edu;
+    static constexpr uint32_t kCmdExtEfuseMode  = 0x000021edu;
+    static constexpr uint32_t kCmdExtMacInit    = 0x000046edu;
+    static constexpr uint32_t kCmdExtSetRxPath  = 0x00004eedu;
+    static constexpr uint8_t  kEvtScanDone      = 0x0du;
+
+    // Shared packed MT7922 CONNAC2 wire payloads (deduplicated across scan/connect/syncDevInfoMac)
+    struct __attribute__((packed)) BssBasicTlv {
+        uint16_t tag, len;
+        uint8_t  active, omacIdx, hwBssIdx, bandIdx;
+        uint32_t connType;
+        uint8_t  connState, wmmIdx, bssid[6];
+        uint16_t bmcTxWlanIdx, bcnInterval;
+        uint8_t  dtimPeriod, phymode;
+        uint16_t staIdx, nonhtBasicPhy;
+        uint8_t  phymodeExt, pad1;
+    };
+    struct __attribute__((packed)) BssInfoBasicReq {
+        uint8_t     bssIdx, pad[3];
+        BssBasicTlv basic;
+    };
+    struct __attribute__((packed)) SnifferModeReq {
+        uint8_t  bandIdx, pad[3];
+        uint16_t tag, len;
+        uint8_t  enable, pad2[3];
+    };
+    struct __attribute__((packed)) DevInfoMacReq {
+        uint8_t  omacIdx, bandIdx;
+        uint16_t pad, tag, len;
+        uint8_t  active, pad2, omac[6];
+    };
+    static_assert(sizeof(BssBasicTlv) == 32u && sizeof(BssInfoBasicReq) == 36u &&
+                  sizeof(SnifferModeReq) == 12u && sizeof(DevInfoMacReq) == 16u,
+                  "MT7922 CONNAC2 wire struct ABI");
+
     static inline uint16_t rdLe16(const uint8_t* p) {
         return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
     }
@@ -1263,7 +1503,7 @@ private:
         return m;
     }
 
-    bool isStopping() const { return stopping_ && *stopping_; }
+    bool isStopping() const { return stopping_ && __atomic_load_n(stopping_, __ATOMIC_ACQUIRE); }
     uint8_t nextSeq() { seq_ = static_cast<uint8_t>((seq_ % 15u) + 1u); return seq_; }
 
     bool submitMcuRetry(bool isFwDl, const void* data, uint32_t len) {
@@ -1277,15 +1517,20 @@ private:
 
     // Polls WA RX ring and ALWAYS feeds MT7922 CONNAC2 kind-6 TX_FREE records
     // into RzRings so the 512 TX tokens are recycled in real time.
-    bool pollWaSkipTxFree(uint8_t* buf, uint32_t cap, uint32_t& lenOut) {
+    bool pollWaSkipTxFree(uint8_t* buf, uint32_t cap, uint32_t& lenOut, uint32_t* budget = nullptr) {
         lenOut = 0;
         for (int i = 0; i < 128; ++i) {
+            if (budget) {
+                if (!*budget || isStopping()) return false;
+                --*budget;
+            }
             uint32_t n = 0;
-            if (!rb_->mcu().pollMcuEvent(rb_->io(), true, buf, cap, &n) || n == 0)
+            if (!pollControl(true, buf, cap, &n) || n == 0)
                 return false;
             if (n >= 4 && (buf[3] >> 3) == 6u) {
                 if (!rb_->rings().ingestTxFreeRecord(rb_->io(), buf, n)) return false;
                 ++txFreeConsumed_;
+                txPending_.noteTxFree();
                 continue;
             }
             lenOut = n;
@@ -1306,12 +1551,11 @@ private:
                 curRateCode_ == NativeRate::kAutoRateWcid1Ba);
     }
 
-    bool submitFrame(const void* data, uint32_t len, bool hwEncrypt) {
-        if (hwEncrypt) {
-            return rb_->rings().submit(rb_->io(), data, len, 0, true);
-        }
-        return rb_->rings().submit(rb_->io(), data, len);
+    bool submitFrame(const void* data, uint32_t len, bool hwEncrypt, bool deferDoorbell = false) {
+        return rb_->rings().submit(rb_->io(), data, len, 0, hwEncrypt, deferDoorbell);
     }
+
+    uint16_t maxBaWin() const { return curPhyHe_ ? 256u : 64u; }
 
     void installHwKeys(const uint8_t bssid[6], uint16_t aid) {
         hwCrypto_.reset();
@@ -1432,7 +1676,7 @@ private:
 
     bool runWpa2Handshake(uint32_t timeoutMs) {
         const uint64_t start = scanMs();
-        for (uint32_t ms = 0; ms < timeoutMs && !isStopping(); ) {
+        for (uint32_t ms = 0; ms < timeoutMs && !isStopping() && !rb_->runtimeFailed(); ) {
             // Unrelated sniffer/broadcast frames must not extend the handshake deadline.
             if (scanMs() - start >= timeoutMs) return false;
             bool gotAny = false;
@@ -1471,7 +1715,9 @@ private:
         for (int i = 0; i < 50 && !isStopping(); ++i) {
             if (submitFrame(data, len, hwEncrypt)) return true;
             uint32_t dummy = 0;
-            (void)pollWaSkipTxFree(rxBuf_, sizeof(rxBuf_), dummy);
+            if (pollWaSkipTxFree(rxBuf_, sizeof(rxBuf_), dummy) && window_.active() &&
+                scanEnvelope(rxBuf_, dummy, true))
+                (void)observeScanEvent(2u, rxBuf_, dummy);
             IOSleep(1);
         }
         return false;
@@ -1487,10 +1733,26 @@ private:
             for (int w = 0; w < 2; ++w) {
                 uint32_t n = 0;
                 const bool ok = (w == 0)
-                    ? rb_->mcu().pollMcuEvent(rb_->io(), false, rxBuf_, sizeof(rxBuf_), &n)
+                    ? pollControl(false, rxBuf_, sizeof(rxBuf_), &n)
                     : pollWaSkipTxFree(rxBuf_, sizeof(rxBuf_), n);
                 if (ok && n >= 32) {
                     gotAny = true;
+                    // A normal MCU frame or malformed native notification
+                    // must never be consumed as a wildcard command reply.
+                    if (window_.active() && normalMcuFrame(rxBuf_)) continue;
+                    if (window_.active() && (rxBuf_[3] >> 3) == 7u &&
+                        (rxBuf_[28] == kEvtScanDone || rxBuf_[28] == 0x11u)) {
+                        (void)observeScanEvent(w == 0 ? 1u : 2u, rxBuf_, n);
+                        continue;
+                    }
+                    // A command reply can be interleaved with an unsolicited
+                    // completion. Route it before filtering by command sequence.
+                    if (window_.active() && (w == 0 || scanEnvelope(rxBuf_, n, true)) &&
+                        (observeScanEvent(w == 0 ? 1u : 2u, rxBuf_, n) ||
+                         rxBuf_[28] == 0x11u)) continue;
+                    // A malformed completion cannot satisfy a wildcard reply.
+                    if (w == 1 && window_.active() && waControlKind(rxBuf_[3] >> 3) &&
+                        rxBuf_[28] == kEvtScanDone) continue;
                     const uint8_t eid = rxBuf_[28];
                     const uint8_t seq = rxBuf_[29];
                     if ((wantEid == 0 || eid == wantEid) && (wantSeq == 0 || seq == wantSeq)) {
@@ -1511,7 +1773,7 @@ private:
     bool waitMgmtReply(const uint8_t mac[6], const uint8_t bssid[6], uint8_t wantFc0,
                        uint32_t timeoutMs, uint16_t* aidOut) {
         const uint64_t start = scanMs();
-        for (uint32_t t = 0; t < timeoutMs && !isStopping(); ) {
+        for (uint32_t t = 0; t < timeoutMs && !isStopping() && !rb_->runtimeFailed(); ) {
             // Unrelated sniffer beacons/frames must not suppress the management timeout.
             if (scanMs() - start >= timeoutMs) return false;
             bool gotAny = false;
@@ -1578,11 +1840,13 @@ private:
         return true;
     }
 
-    bool submitScanWithSeq(uint8_t scanSeq, bool online, const uint8_t* target, uint8_t len) {
+    bool submitScanWithSeq(uint8_t scanSeq, bool online, const uint8_t* target, uint8_t len, uint8_t first = 0) {
         static_assert(sizeof(airport_scan::Request) <= sizeof(auxBuf_));
         auto* req = reinterpret_cast<airport_scan::Request*>(auxBuf_);
-        req->fill(scanSeq, online, target, len);
-        return sendCeCmd(0x00040003u, req, sizeof(*req), online);
+        req->fill(scanSeq, online, target, len, first);
+        if (!sendCeCmd(kCmdCeStartScan, req, sizeof(*req), online)) return false;
+        if (online) scanWmTicket_ = rb_->mcu().txMcuWmSubmitted();
+        return true;
     }
 
     // Exact CONNAC2 CE command framing matching the MT7922 scan protocol
@@ -1612,7 +1876,8 @@ private:
         return true;
     }
 
-    bool sendUniCmd(uint32_t cid, uint8_t option, const void* payload, uint32_t len) {
+    bool sendUniCmd(uint32_t cid, uint8_t option, const void* payload, uint32_t len,
+                    uint32_t timeoutMs = 2000) {
         const uint32_t tot = 48u + len;
         if (tot > sizeof(cmdBuf_)) return false;
         bzero(cmdBuf_, tot);
@@ -1626,22 +1891,22 @@ private:
         cmdBuf_[43] = option;
         if (len > 0 && payload) memcpy(cmdBuf_ + 48, payload, len);
         if (!submitMcuRetry(false, cmdBuf_, tot)) return false;
-        return waitEvent(0x01u, seq, 2000);
+        return waitEvent(0x01u, seq, timeoutMs);
     }
 
     bool updateStaRec(const uint8_t bssid[6], uint16_t aid, uint8_t band, int rssi,
                       const PhyProfile& phy, bool add) {
         const size_t len1 = buildStaRecUpdate(auxBuf_, 512u, bssid, aid, band, rssi, phy, add);
-        if (!len1 || !sendUniCmd(0x00020003u, 7, auxBuf_, static_cast<uint32_t>(len1)))
+        if (!len1 || !sendUniCmd(kCmdUniStaRec, 7, auxBuf_, static_cast<uint32_t>(len1)))
             return false;
         if (!add) return true;
         const size_t len2 = buildStaRecAssoc(auxBuf_, 512u, bssid, aid, band, rssi, phy);
-        return len2 && sendUniCmd(0x00020003u, 7, auxBuf_, static_cast<uint32_t>(len2));
+        return len2 && sendUniCmd(kCmdUniStaRec, 7, auxBuf_, static_cast<uint32_t>(len2));
     }
 
     bool updateStaRecBa(uint8_t tid, uint16_t ssn, uint16_t win, bool enable, bool tx) {
         const size_t len = buildStaRecBa(auxBuf_, 64u, tid, ssn, win, enable, tx);
-        return len && sendUniCmd(0x00020003u, 7, auxBuf_, static_cast<uint32_t>(len));
+        return len && sendUniCmd(kCmdUniStaRec, 7, auxBuf_, static_cast<uint32_t>(len));
     }
 
     void sendDeauth(const uint8_t mac[6], const uint8_t bssid[6]) {
@@ -1658,52 +1923,33 @@ private:
     bool syncDevInfoMac(const uint8_t mac[6]) {
         if (!mac) return false;
         if (devActive_ && memcmp(devMac_, mac, 6) == 0) return true;
-        struct __attribute__((packed)) BssBasicOff {
-            uint16_t tag, len;
-            uint8_t active, omacIdx, hwBssIdx, bandIdx;
-            uint32_t connType;
-            uint8_t connState, wmmIdx, bssid[6];
-            uint16_t bmcTxWlanIdx, bcnInterval;
-            uint8_t dtimPeriod, phymode;
-            uint16_t staIdx, nonhtBasicPhy;
-            uint8_t phymodeExt, pad1;
-        };
-        struct __attribute__((packed)) BssInfoOffReq {
-            uint8_t bssIdx, pad[3];
-            BssBasicOff basic;
-        };
-        struct __attribute__((packed)) DevInfoReq {
-            uint8_t omacIdx, bandIdx;
-            uint16_t pad, tag, len;
-            uint8_t active, pad2, omac[6];
-        };
         // MT7922 CONNAC2 ignores DEV_INFO(active=1) MAC changes on an already-active
         // omacIdx=0 until BSS_INFO and DEV_INFO are explicitly deactivated first.
         if (devActive_) {
             if (bssActive_) {
-                BssInfoOffReq bssOff{};
+                BssInfoBasicReq bssOff{};
                 bssOff.basic.tag = 0; bssOff.basic.len = 32; bssOff.basic.active = 0;
                 bssOff.basic.connType = 0x00010001u; bssOff.basic.connState = 0;
                 bssOff.basic.bmcTxWlanIdx = 19; bssOff.basic.staIdx = 19;
-                if (!sendUniCmd(0x00020002u, 7, &bssOff, sizeof(bssOff))) {
+                if (!sendUniCmd(kCmdUniBssInfo, 7, &bssOff, sizeof(bssOff))) {
                     IOLog("AeroMTK: syncDevInfoMac failed to deactivate BSS_INFO\n");
                     return false;
                 }
                 bssActive_ = false;
             }
-            DevInfoReq devOff{};
+            DevInfoMacReq devOff{};
             devOff.tag = 0; devOff.len = 12; devOff.active = 0;
             memcpy(devOff.omac, devMac_, 6);
-            if (!sendUniCmd(0x00020001u, 7, &devOff, sizeof(devOff))) {
+            if (!sendUniCmd(kCmdUniDevInfo, 7, &devOff, sizeof(devOff))) {
                 IOLog("AeroMTK: syncDevInfoMac failed to deactivate old DEV_INFO\n");
                 return false;
             }
             devActive_ = false;
         }
-        DevInfoReq devOn{};
+        DevInfoMacReq devOn{};
         devOn.tag = 0; devOn.len = 12; devOn.active = 1;
         memcpy(devOn.omac, mac, 6);
-        if (!sendUniCmd(0x00020001u, 7, &devOn, sizeof(devOn))) {
+        if (!sendUniCmd(kCmdUniDevInfo, 7, &devOn, sizeof(devOn))) {
             IOLog("AeroMTK: syncDevInfoMac failed to activate new DEV_INFO\n");
             return false;
         }
@@ -1717,11 +1963,11 @@ private:
         lastMcastSeqCtrl_ = 0xffffu;
     }
 
-    void setDeepSleep(bool enable) {
+    void setDeepSleep(bool enable, uint32_t timeoutMs = 2000) {
         uint8_t body[16];
         bzero(body, sizeof(body));
         body[4] = 1; body[6] = 12; body[8] = enable ? 1u : 0u;
-        (void)sendUniCmd(0x00020004u, 7, body, sizeof(body));
+        (void)sendUniCmd(kCmdUniPowerCtrl, 7, body, sizeof(body), timeoutMs);
     }
 
     bool downloadFirmware() {
@@ -1843,7 +2089,7 @@ private:
         for (int i = 0; i < 120 && !isStopping(); ++i) {
             uint32_t n = 0;
             (void)rb_->rings().poll(rb_->io(), rxBuf_, sizeof(rxBuf_), &n);
-            (void)rb_->mcu().pollMcuEvent(rb_->io(), false, rxBuf_, sizeof(rxBuf_), &n);
+            (void)pollControl(false, rxBuf_, sizeof(rxBuf_), &n);
             (void)pollWaSkipTxFree(rxBuf_, sizeof(rxBuf_), n);
             IOSleep(1);
         }
@@ -2006,6 +2252,7 @@ private:
     bool bmcStaRecActive_ = false;
     bool qosActive_ = false;
     bool txBaActive_ = false;
+    bool curPhyHe_ = false;
     uint64_t txBaNextReqMs_ = 0;
     uint8_t txBaDialogToken_ = 1u;
     uint8_t txBaRetries_ = 0u;
@@ -2028,14 +2275,18 @@ private:
     uint32_t onlineScanDoneCount_ = 0;
     uint32_t onlineScanCancelCount_ = 0;
     uint32_t onlineScanTimeoutCount_ = 0;
+    uint32_t lastScanEvtDiag_ = 0, lastScanDoneEvt_ = 0;
+    ScanTrace scanTrace_{};
+    uint32_t scanWmTicket_ = 0;
+    uint32_t scanDeadlineHits_ = 0, scanShort_ = 0, scanIdle_ = 0, scanAbsence_ = 0;
     uint32_t txDropSubmitCrypto_ = 0;
     uint32_t txDropSubmitInvalid_ = 0;
     uint32_t csaEvents_ = 0;
+    uint32_t rxOversizeRecovered_ = 0;
     uint8_t  curStaMac_[6] = {};
     Mt7922ScanAp curAp_{};
     uint8_t cmdBuf_[4096] = {};
     uint8_t rxBuf_[4096] = {};
-    uint8_t rxBatchBuf_[rz616::batch::Capacity] = {};
     uint8_t auxBuf_[4096] = {};
     uint8_t txBuf_[2048] = {};
     uint8_t cryptoTxBuf_[2048] = {};

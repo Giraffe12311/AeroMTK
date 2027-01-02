@@ -100,6 +100,12 @@ public:
     bool wfdmaStarted() const { return wfdmaStarted_; }
     uint32_t txFwDlSubmitted() const { return txFwDlSubmitted_; }
     uint32_t txMcuWmSubmitted() const { return txMcuWmSubmitted_; }
+    // Ticket is the submitted count immediately after a successful WM
+    // enqueue in this session. Only compare recent tickets (<2^31 apart).
+    // This is DMA progress at the last WM submission, not firmware success.
+    bool wmFetchedAtLastSubmit(uint32_t ticket) const {
+        return uint32_t(wmFetched_ - ticket) < 0x80000000u;
+    }
     uint32_t rxMcuWmReceived() const { return rxMcuWmReceived_; }
     uint32_t rxMcuWaReceived() const { return rxMcuWaReceived_; }
 
@@ -415,8 +421,13 @@ public:
         prod = nextProd;
         if (isFwDl)
             ++txFwDlSubmitted_;
-        else
+        else {
+            // Reuse the validated DIDX read before publishing this command.
+            // One slot is always reserved, so equal indices mean empty.
+            const uint32_t pending = (nextProd + slots - 1u - didx) % slots;
+            wmFetched_ = txMcuWmSubmitted_ - pending;
             ++txMcuWmSubmitted_;
+        }
         return true;
     }
 
@@ -604,6 +615,7 @@ private:
         rxMcuWaCons_ = 0;
         txFwDlSubmitted_ = 0;
         txMcuWmSubmitted_ = 0;
+        wmFetched_ = 0;
         rxMcuWmReceived_ = 0;
         rxMcuWaReceived_ = 0;
         wfdmaStarted_ = false;
@@ -641,6 +653,7 @@ private:
     uint32_t rxMcuWaCons_ = 0;
     uint32_t txFwDlSubmitted_ = 0;
     uint32_t txMcuWmSubmitted_ = 0;
+    uint32_t wmFetched_ = 0;
     uint32_t rxMcuWmReceived_ = 0;
     uint32_t rxMcuWaReceived_ = 0;
     bool wfdmaStarted_ = false;

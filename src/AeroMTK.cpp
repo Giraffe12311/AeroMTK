@@ -1,5 +1,5 @@
 #include "AeroMTK.hpp"
-#include "DataPathRecovery.hpp"
+#include <kern/clock.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/network/IOOutputQueue.h>
 #include <libkern/c++/OSData.h>
@@ -74,7 +74,7 @@ OSDefineMetaClassAndStructors(AeroMTK, IO80211Controller);
 
 bool AeroMTK::init(OSDictionary* properties) {
     if (!IO80211Controller::init(properties)) return false;
-    fPowerOn = true;
+    setPowerOn(true);
     fFwNotified = false;
     return true;
 }
@@ -94,7 +94,7 @@ void AeroMTK::free() {
         fScanCache = nullptr;
     }
     if (fTxBuf) {
-        IOFreeData(fTxBuf, kTxRingCap * kMaxFrameLen);
+        IOFreeData(fTxBuf, kTxRingCap * kTxSlotStride);
         fTxBuf = nullptr;
     }
     if (fTxLock) {
@@ -249,7 +249,7 @@ bool AeroMTK::start(IOService* provider) {
     void* rbMem = IOMallocZeroData(sizeof(rz616::RzRingsBridge));
     void* coreMem = IOMallocZeroData(sizeof(Mt7922Core));
     fScanCache = static_cast<rz616_beacon_msg*>(IOMallocZeroData(kMaxScanCache * sizeof(rz616_beacon_msg)));
-    fTxBuf = static_cast<uint8_t*>(IOMallocZeroData(kTxRingCap * kMaxFrameLen));
+    fTxBuf = static_cast<uint8_t*>(IOMallocZeroData(kTxRingCap * kTxSlotStride));
     fScratch = static_cast<WorkerScratch*>(IOMallocZeroData(sizeof(WorkerScratch)));
     if (!fHwLock || !fTxLock || !rbMem || !coreMem || !fScanCache || !fTxBuf || !fScratch) {
         if (rbMem) IOFreeData(rbMem, sizeof(rz616::RzRingsBridge));
@@ -265,7 +265,7 @@ bool AeroMTK::start(IOService* provider) {
         IOLog("AeroMTK: RzRingsBridge::attach failed\n");
         return false;
     }
-    fCore->bind(fRingBridge, &fStopping);
+    fCore->bind(fRingBridge, &fWorker.stopRequested);
 
     if (!IO80211Controller::start(provider)) {
         IOLog("AeroMTK: IO80211Controller::start failed\n");
@@ -277,30 +277,40 @@ bool AeroMTK::start(IOService* provider) {
     setProperty("aeromtk-wfdma", "pending");
     setProperty("aeromtk-fw", "pending");
 
-    fStarted = true;
-    fStopping = false;
-    fWorkerExited = false;
-    registerService();
-
+    IOLockLock(fHwLock);
+    fWorker.startLocked();
+    __atomic_store_n(&fStarted, true, __ATOMIC_RELEASE);
     if (kernel_thread_start(&AeroMTK::workerEntry, this, &fWorkerThread) != KERN_SUCCESS) {
-        fWorkerExited = true;
+        __atomic_store_n(&fStarted, false, __ATOMIC_RELEASE);
+        fWorker.finishLocked([&](void* event) { IOLockWakeup(fHwLock, event, false); });
+        IOLockUnlock(fHwLock);
         IOLog("AeroMTK: failed to start kernel worker thread\n");
         return false;
     }
+    IOLockUnlock(fHwLock);
+    registerService();
     IOLog("AeroMTK: stage 2 start complete (pci=0x%08x), worker launched\n", pciId);
     return true;
 }
 
 void AeroMTK::stop(IOService* provider) {
     IOLog("AeroMTK: stop\n");
-    fStarted = false;
-    fStopping = true; // Also interrupt a warm query before waiting for fHwLock.
+    fWorker.cancel(); // Interrupt firmware waits before acquiring the hardware lock.
+    __atomic_store_n(&fStarted, false, __ATOMIC_RELEASE);
     if (fHwLock) {
         IOLockLock(fHwLock);
+        fScanTicket.abort();
+        fJoinRequested = fLeaveRequested = false;
         kwpa2_wipe(&fPendingJoin, sizeof(fPendingJoin));
         IOLockWakeup(fHwLock, &fWorkEvent, false);
+        fWorker.waitLocked([&](void* event) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(3000, 1000000, &deadline);
+            if (IOLockSleepDeadline(fHwLock, event, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+                IOLog("AeroMTK: still waiting for worker before DMA shutdown\n");
+        });
+        __atomic_store_n(&fFwReady, false, __ATOMIC_RELEASE);
         IOLockUnlock(fHwLock);
-        for (int i = 0; i < 300 && !fWorkerExited; ++i) IOSleep(10);
     }
     clearStoredKey();
     if (fWorkerThread) {
@@ -313,7 +323,7 @@ void AeroMTK::stop(IOService* provider) {
 
 IOReturn AeroMTK::publishPortsGated(OSObject* owner, void*, void*, void*, void*) {
     AeroMTK* self = OSDynamicCast(AeroMTK, owner);
-    if (!self || !self->fStarted || self->fPortPublished) return kIOReturnSuccess;
+    if (!self || !self->started() || self->fPortPublished) return kIOReturnSuccess;
     self->setProperty(kIOMACAddress, self->fMac, sizeof(self->fMac));
     self->publishInterface();
     self->publishEther();
@@ -326,15 +336,41 @@ IOReturn AeroMTK::publishPortsGated(OSObject* owner, void*, void*, void*, void*)
 
 void AeroMTK::workerEntry(void* parameter, wait_result_t) {
     AeroMTK* self = static_cast<AeroMTK*>(parameter);
-    if (self) self->workerMain();
+    if (self) {
+        self->workerMain();
+        IOLockLock(self->fHwLock);
+        self->fWorker.finishLocked([&](void* event) { IOLockWakeup(self->fHwLock, event, false); });
+        IOLockUnlock(self->fHwLock); // Final access to the controller.
+    }
     thread_terminate(current_thread());
+}
+
+IOReturn AeroMTK::workerAction(IOCommandGate::Action action, void* a0, void* a1,
+                                    void* a2, void* a3) {
+    // stop() may own the family gate. Never queue a blocking runAction behind
+    // it while stop() waits for this worker. attemptAction is synchronous.
+    if (!fGate) return kIOReturnNotReady;
+    struct Call {
+        IOCommandGate::Action fn;
+        void* args[4];
+        bool* entered;
+    };
+    return fWorker.run([&](bool& invoked) -> IOReturn {
+        Call call{action, {a0,a1,a2,a3}, &invoked};
+        return fGate->attemptAction([](OSObject* owner, void* arg, void*, void*, void*) -> IOReturn {
+            auto* c = static_cast<Call*>(arg);
+            *c->entered = true;
+            if (static_cast<AeroMTK*>(owner)->stopping()) return kIOReturnAborted;
+            return c->fn(owner, c->args[0], c->args[1], c->args[2], c->args[3]);
+        }, &call);
+    }, [] { IOSleep(1); }, IOReturn(kIOReturnCannotLock), IOReturn(kIOReturnAborted));
 }
 
 IOReturn AeroMTK::etherBoundGated(OSObject* owner, void*, void*, void*, void*) {
     auto* self = OSDynamicCast(AeroMTK, owner);
-    if (!self || !self->fStarted) return kIOReturnSuccess;
+    if (!self || !self->started()) return kIOReturnSuccess;
     self->setProperty("aeromtk-state", "bound");
-    if (self->fPowerOn) {
+    if (self->isPowerOn()) {
         self->notifyAvailable();
         self->postEvent(1, nullptr, 0); // APPLE80211_M_POWER_CHANGED
     }
@@ -343,7 +379,7 @@ IOReturn AeroMTK::etherBoundGated(OSObject* owner, void*, void*, void*, void*) {
 
 IOReturn AeroMTK::pushScanGated(OSObject* owner, void* a0, void*, void*, void*) {
     auto* self = OSDynamicCast(AeroMTK, owner);
-    if (self && self->fStarted && self->fHwLock) {
+    if (self && self->started() && self->fHwLock) {
         if (a0) {
             IOLockLock(self->fHwLock);
             const bool valid = self->fScanTicket.finish(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0)));
@@ -358,7 +394,7 @@ IOReturn AeroMTK::pushScanGated(OSObject* owner, void* a0, void*, void*, void*) 
 IOReturn AeroMTK::joinBeginGated(OSObject* owner, void* a0, void*, void*, void*) {
     auto* self = OSDynamicCast(AeroMTK, owner);
     const uint32_t seq = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
-    if (!self || !self->fPowerOn || seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
+    if (!self || !self->isPowerOn() || seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
         return kIOReturnAborted;
     }
     if (self->fLinkState == 2) {
@@ -372,7 +408,7 @@ IOReturn AeroMTK::joinBeginGated(OSObject* owner, void* a0, void*, void*, void*)
 IOReturn AeroMTK::joinReuseGated(OSObject* owner, void* a0, void*, void*, void*) {
     auto* self = OSDynamicCast(AeroMTK, owner);
     const uint32_t seq = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
-    if (!self || !self->fPowerOn || seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
+    if (!self || !self->isPowerOn() || seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
         return kIOReturnAborted;
     }
     if (self->fLinkState != 2) return kIOReturnNotReady;
@@ -383,7 +419,7 @@ IOReturn AeroMTK::joinReuseGated(OSObject* owner, void* a0, void*, void*, void*)
 IOReturn AeroMTK::roamPauseTxGated(OSObject* owner, void* a0, void*, void*, void*) {
     auto* self = OSDynamicCast(AeroMTK, owner);
     const uint32_t seq = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a0));
-    if (!self || !self->fPowerOn || self->fLinkState != 2 ||
+    if (!self || !self->isPowerOn() || self->fLinkState != 2 ||
         seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
         return kIOReturnAborted;
     }
@@ -406,7 +442,7 @@ IOReturn AeroMTK::roamCommitGated(OSObject* owner, void* a0, void* a1, void* a2,
     const uint32_t seq = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a1));
     const bool restored = (a2 != nullptr);
     if (!self || !info) return kIOReturnBadArgument;
-    if (!self->fPowerOn || self->fLinkState != 2 ||
+    if (!self->isPowerOn() || self->fLinkState != 2 ||
         seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
         return kIOReturnAborted;
     }
@@ -454,7 +490,7 @@ IOReturn AeroMTK::linkUpGated(OSObject* owner, void* a0, void* a1, void*, void*)
     auto* info = static_cast<const rz616_wifi_link_info*>(a0);
     const uint32_t seq = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(a1));
     if (!self || !info) return kIOReturnBadArgument;
-    if (!self->fPowerOn || seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
+    if (!self->isPowerOn() || seq != __atomic_load_n(&self->fCmdSeq, __ATOMIC_ACQUIRE)) {
         return kIOReturnAborted;
     }
     self->linkUpLocked(*info);
@@ -541,7 +577,7 @@ IOReturn AeroMTK::metricsGated(OSObject* owner, void* a0, void*, void*, void*) {
     MetricsCache localFallback{};
     MetricsCache& mc = c ? *c : localFallback;
 
-    setU32("aeromtk-tx-sent", mc.txSent, self->fTxSent);
+    setU32("aeromtk-tx-sent", mc.txSent, __atomic_load_n(&self->fTxSent, __ATOMIC_RELAXED));
     setU32("aeromtk-tx-drop", mc.txDrop, txDrop);
     setU32("aeromtk-tx-drop-flush", mc.txDropFlush, flushed);
     setU32("aeromtk-tx-drop-submit", mc.txDropSubmit, submitted);
@@ -551,12 +587,14 @@ IOReturn AeroMTK::metricsGated(OSObject* owner, void* a0, void*, void*, void*) {
     setU32("aeromtk-tx-drop-badlen", mc.txDropBadLen, dropBadLen);
     setU32("aeromtk-tx-drop-copy", mc.txDropCopy, dropCopy);
     setU32("aeromtk-tx-q-peak", mc.txQPeak, qPeak);
-    setU32("aeromtk-rx-ok", mc.rxOk, self->fRxDelivered);
-    setU32("aeromtk-online-scan-busy", mc.onlineScanBusy, self->fOnlineScanBusy);
-    setU32("aeromtk-roam-ok", mc.roamOk, self->fRoamOk);
-    setU32("aeromtk-roam-fail", mc.roamFail, self->fRoamFail);
-    setU32("aeromtk-roam-restore", mc.roamRestore, self->fRoamRestore);
-    if (self->fCore) {
+    setU32("aeromtk-rx-ok", mc.rxOk, __atomic_load_n(&self->fRxDelivered, __ATOMIC_RELAXED));
+    setU32("aeromtk-online-scan-busy", mc.onlineScanBusy, __atomic_load_n(&self->fOnlineScanBusy, __ATOMIC_RELAXED));
+    setU32("aeromtk-scan-tx-wait", mc.scanTxWait, __atomic_load_n(&self->fScanTxWait, __ATOMIC_RELAXED));
+    setU32("aeromtk-scan-tx-resumed", mc.scanTxResumed, __atomic_load_n(&self->fScanTxResumed, __ATOMIC_RELAXED));
+    setU32("aeromtk-roam-ok", mc.roamOk, __atomic_load_n(&self->fRoamOk, __ATOMIC_RELAXED));
+    setU32("aeromtk-roam-fail", mc.roamFail, __atomic_load_n(&self->fRoamFail, __ATOMIC_RELAXED));
+    setU32("aeromtk-roam-restore", mc.roamRestore, __atomic_load_n(&self->fRoamRestore, __ATOMIC_RELAXED));
+    if (self->fCore && __atomic_load_n(&self->fFwReady, __ATOMIC_ACQUIRE)) {
         setU32("aeromtk-tx-free", mc.txFree, self->fCore->txFreeConsumed());
         setU32("aeromtk-tx-deferred", mc.txDeferred, self->fCore->txDeferredCount());
         setU32("aeromtk-tx-recovered", mc.txRecovered, self->fCore->txRecoveredCount());
@@ -574,9 +612,46 @@ IOReturn AeroMTK::metricsGated(OSObject* owner, void* a0, void*, void*, void*) {
         setU32("aeromtk-online-scan-cancel", mc.scanCancel, self->fCore->onlineScanCancelCount());
         setU32("aeromtk-online-scan-timeout", mc.scanTimeout, self->fCore->onlineScanTimeoutCount());
         setU32("aeromtk-last-scan-ms", mc.lastScanMs, self->fCore->lastScanDurationMs());
+        setU32("aeromtk-last-scan-batches", mc.scanBatches, self->fCore->lastScanBatches());
+        setU32("aeromtk-last-scan-seq-mismatch", mc.scanMismatch, self->fCore->lastScanMismatches());
+        setU32("aeromtk-last-scan-invalid-count", mc.scanInvalid, self->fCore->lastScanInvalidCounts());
+        setU32("aeromtk-last-scan-done-evt", mc.scanDoneEvt, self->fCore->lastScanDoneEvt());
+        setU32("aeromtk-scan-short-events", mc.scanShort, self->fCore->scanShortEvents());
+        setU32("aeromtk-last-scan-budget-ms", mc.scanBudget, self->fCore->scanBatchBudgetMs());
+        setU32("aeromtk-scan-deadline-hits", mc.scanDeadline, self->fCore->scanDeadlineHits());
+        setU32("aeromtk-last-scan-raw-wm", mc.scanTrace.wm, self->fCore->scanTrace().wm);
+        setU32("aeromtk-last-scan-raw-wa", mc.scanTrace.wa, self->fCore->scanTrace().wa);
+        setU32("aeromtk-last-scan-raw-data", mc.scanTrace.data, self->fCore->scanTrace().data);
+        setU32("aeromtk-last-scan-raw-candidates", mc.scanTrace.candidates, self->fCore->scanTrace().candidates);
+        setU32("aeromtk-last-scan-raw-padded", mc.scanTrace.padded, self->fCore->scanTrace().padded);
+        setU32("aeromtk-last-scan-raw-wm-pre-cancel", mc.scanTrace.wmPreCancel, self->fCore->scanTrace().wmPreCancel);
+        setU32("aeromtk-last-scan-raw-rx-events", mc.scanTrace.rxEvents, self->fCore->scanTrace().rxEvents);
+        setU32("aeromtk-last-scan-raw-normal-mcu", mc.scanTrace.normalMcu, self->fCore->scanTrace().normalMcu);
+        setU32("aeromtk-last-scan-raw-bad-event-len", mc.scanTrace.badEventLen, self->fCore->scanTrace().badEventLen);
+        setU32("aeromtk-last-scan-raw-done-len", mc.scanTrace.doneLen, self->fCore->scanTrace().doneLen);
+        setU32("aeromtk-last-scan-raw-routed", mc.scanTrace.routed, self->fCore->scanTrace().routed);
+        setU32("aeromtk-last-scan-raw-accepted", mc.scanTrace.accepted, self->fCore->scanTrace().accepted);
+        setU32("aeromtk-last-scan-raw-last", mc.scanTrace.last, self->fCore->scanTrace().last);
+        setU32("aeromtk-last-scan-raw-last-ms", mc.scanTrace.lastMs, self->fCore->scanTrace().lastMs);
+        setU32("aeromtk-last-scan-raw-done", mc.scanTrace.done, self->fCore->scanTrace().done);
+        setU32("aeromtk-last-scan-raw-done-ms", mc.scanTrace.doneMs, self->fCore->scanTrace().doneMs);
+        setU32("aeromtk-scan-submit-retries", mc.scanRetries, self->fCore->scanSubmitRetries());
+        setU32("aeromtk-scan-submit-timeouts", mc.scanSubmitTimeouts, self->fCore->scanSubmitTimeouts());
+        setU32("aeromtk-scan-away", mc.scanAway, self->fCore->scanAwayNotices());
+        setU32("aeromtk-scan-return", mc.scanReturn, self->fCore->scanReturnNotices());
+        setU32("aeromtk-scan-idle-events", mc.scanIdle, self->fCore->scanIdleEvents());
+        setU32("aeromtk-scan-absence-events", mc.scanAbsence, self->fCore->scanAbsenceEvents());
+        setU32("aeromtk-tx-ba-active", mc.txBa, self->fCore->txBaActive());
+        setU32("aeromtk-tx-rate-code", mc.txRate, self->fCore->txRateCode());
+        setU32("aeromtk-last-scan-evt", mc.lastScanEvt, self->fCore->lastScanEvtDiag());
         setU32("aeromtk-probe-ack", mc.probeAck, self->fCore->probeAckCount());
         setU32("aeromtk-probe-noack", mc.probeNoAck, self->fCore->probeNoAckCount());
         setU32("aeromtk-csa-events", mc.csaEvents, self->fCore->csaEventCount());
+        setU32("aeromtk-rx-oversize-ok", mc.rxOversizeOk, self->fCore->rxOversizeRecovered());
+        if (self->fRingBridge) {
+            setU32("aeromtk-rx-scatter-drop", mc.rxScatterDrop,
+                   self->fRingBridge->rings().rxScatterDropped());
+        }
     }
     setStr("aeromtk-phy-source", mc.phySource, m->phy.fromPrxv ? "prxv" : "assoc");
     setStr("aeromtk-phy-mode", mc.phyMode, airport_phy::LivePhyTracker::modeName(m->phy.phyMode));
@@ -702,9 +777,10 @@ void AeroMTK::postLqm() {
     const uint64_t t = nowNs();
     const bool baseline = !fLastLqmNs || t < fLastLqmNs;
     if (!baseline && t - fLastLqmNs < 3000000000ULL) return;
-    const uint32_t rxDelta = baseline ? 0 : (fRxDelivered - fLastLqmRx);
+    const uint32_t rxTotal = __atomic_load_n(&fRxDelivered, __ATOMIC_RELAXED);
+    const uint32_t rxDelta = baseline ? 0 : (rxTotal - fLastLqmRx);
     fLastLqmNs = t;
-    fLastLqmRx = fRxDelivered;
+    fLastLqmRx = rxTotal;
     uint8_t buf[0x250];
     bzero(buf, sizeof(buf));
     buf[0] = 1;
@@ -728,50 +804,69 @@ void AeroMTK::deliverRxEth(void* ctx, const uint8_t* eth, uint32_t len) {
         self->freePacket(m, 0);
         return;
     }
-    self->fEtherIface->inputPacket(m, len, 0, nullptr);
-    self->fRxDelivered++;
+    self->fEtherIface->inputPacket(m, len, IONetworkInterface::kInputOptionQueuePacket, nullptr);
+    ++self->fRxQueued;
+    __atomic_fetch_add(&self->fRxDelivered, 1u, __ATOMIC_RELAXED);
+}
+
+void AeroMTK::flushRxQueue() {
+    if (fRxQueued == 0u) return;
+    fRxQueued = 0u;
+    if (fEtherIface && fEtherIface->getIfnet()) {
+        fEtherIface->flushInputQueue();
+    }
 }
 
 void AeroMTK::drainTxQueue() {
-    if (!fTxLock || !fCore || !fScratch || !fCore->associated()) return;
+    if (!fTxLock || !fCore || !fScratch || !fTxBuf || !fCore->associated()) return;
     // First service any deferred head-of-line frame to preserve strict FIFO order.
     if (fCore->hasPendingTx()) {
-        const auto res = fCore->flushDeferredTx();
+        const auto res = fCore->flushDeferredTx(true);
         if (res == airport_tx::Result::Deferred) return;
         if (res == airport_tx::Result::Sent) {
-            fTxSent++;
+            __atomic_fetch_add(&fTxSent, 1u, __ATOMIC_RELAXED);
         } else if (res == airport_tx::Result::Dropped) {
             __atomic_fetch_add(&fTxSubmitFailed, 1u, __ATOMIC_RELAXED);
         }
     }
     uint8_t curMac[6] = {};
     snapshotStationMac(curMac);
-    for (int burst = 0; burst < 64 && !fStopping; ++burst) {
+    const uint32_t burstLimit = fCore->scanTxLimit();
+    for (uint32_t burst = 0; burst < burstLimit && !stopping(); ++burst) {
+        uint32_t slot = 0;
         uint16_t len = 0;
         IOSimpleLockLock(fTxLock);
-        if (fTxCount > 0) {
-            len = fTxLens[fTxHead];
-            memcpy(fScratch->txFrame + Mt7922Core::kTxHeadroom, fTxBuf + fTxHead * kMaxFrameLen, len);
+        if (fDataActive && fTxCount > 0) {
+            slot = fTxHead;
+            len = fScratch->txLens[slot];
+        }
+        IOSimpleLockUnlock(fTxLock);
+        if (len == 0) break;
+        // Encapsulate directly in-place on fTxBuf[slot] (slot stays pinned until popped
+        // below, and outputPacket cannot overwrite while fDataActive is false).
+        const auto res = fCore->transmitEthernetInPlace(
+            curMac, fTxBuf + slot * kTxSlotStride, len, true);
+        IOSimpleLockLock(fTxLock);
+        if (fTxCount > 0 && fTxHead == slot) {
             fTxHead = (fTxHead + 1) & (kTxRingCap - 1);
             __atomic_store_n(&fTxCount, fTxCount - 1u, __ATOMIC_RELEASE);
         }
         IOSimpleLockUnlock(fTxLock);
-        if (len == 0) break;
-        const auto res = fCore->transmitEthernetInPlace(curMac, fScratch->txFrame, len);
         if (res == airport_tx::Result::Sent) {
-            fTxSent++;
+            __atomic_fetch_add(&fTxSent, 1u, __ATOMIC_RELAXED);
         } else if (res == airport_tx::Result::Deferred) {
-            // Yield immediately to pollOnlineRx() so WA TX_FREE tokens are recycled.
+            // Commit already-queued frames and yield to WA TX_FREE recycling.
             break;
         } else {
             __atomic_fetch_add(&fTxSubmitFailed, 1u, __ATOMIC_RELAXED);
         }
     }
+    fCore->flushTxDoorbell();
 }
 
 IOReturn AeroMTK::recoveryGated(OSObject* owner, void* resume, void*, void*, void*) {
     auto* self = OSDynamicCast(AeroMTK, owner);
-    if (!self || !self->fStarted || self->fStopping) return kIOReturnAborted;
+    if (!self || !self->started() || self->stopping()) return kIOReturnAborted;
     if (!resume) {
         __atomic_store_n(&self->fFwReady, false, __ATOMIC_RELEASE);
         // Cancel pending requests, report link down and flush the software TX queue.
@@ -780,8 +875,9 @@ IOReturn AeroMTK::recoveryGated(OSObject* owner, void* resume, void*, void*, voi
         self->setProperty("aeromtk-link", "data-path-down");
         return kIOReturnSuccess;
     }
+    self->fFwNotified = false;
     __atomic_store_n(&self->fFwReady, true, __ATOMIC_RELEASE);
-    if (self->fPowerOn) {
+    if (self->isPowerOn()) {
         self->fLastAvailableNs = 0;
         self->notifyAvailable();
         (void)self->requestScan();
@@ -789,34 +885,61 @@ IOReturn AeroMTK::recoveryGated(OSObject* owner, void* resume, void*, void*, voi
     return kIOReturnSuccess;
 }
 
-bool AeroMTK::recoverDataPath() {
+bool AeroMTK::recoverDataPath(uint32_t* failedStepOut) {
     // Single worker, same lock as deactivateHardware(). No workloop callbacks
     // while retiring DMA. Never reuse old tokens, AP state or encryption keys.
+    uint32_t failedStep = 0;
     IOLockLock(fHwLock);
-    if (fStopping) { IOLockUnlock(fHwLock); return false; }
+    if (stopping()) { IOLockUnlock(fHwLock); return false; }
     fLeaveRequested = false;
     fCore->~Mt7922Core();
     fCore = new (fCore) Mt7922Core();
-    fCore->bind(fRingBridge, &fStopping);
+    fCore->bind(fRingBridge, &fWorker.stopRequested);
     const bool ok = airport_recovery::restart(*fRingBridge,
-        [&] { return !fStopping && fRingBridge->activateFullPipeline(); },
-        [&] { return !fStopping && fCore->verifyWarmSession(fHwMac); });
+        [&] { return !stopping() && fRingBridge->activateFullPipeline(); },
+        [&] { return !stopping() && fCore->verifyWarmSession(fHwMac); },
+        &failedStep);
     fHwActive = fRingBridge->active();
     IOLockUnlock(fHwLock);
+    if (failedStepOut) *failedStepOut = failedStep;
     setProperty("aeromtk-wfdma-stage", fRingBridge->activateStage(), 32);
+    setProperty("aeromtk-recovery-step", failedStep, 32);
+    IOLog("AeroMTK: recoverDataPath ok=%d step=%u stage=%u\n",
+          ok ? 1 : 0, failedStep, fRingBridge->activateStage());
     return ok;
+}
+
+bool AeroMTK::awaitPowerRetry(bool limited, uint32_t step) {
+    // Keep one worker and wait without polling. Never hold the command gate
+    // during retirement, the wait, or the subsequent warm restart.
+    IOLockLock(fHwLock);
+    const bool safe = airport_recovery::canRetry(*fRingBridge, limited, step);
+    const bool armed = fPowerRetry.arm(safe, isPowerOn(), stopping());
+    IOLockUnlock(fHwLock);
+    if (!armed) return false;
+    setProperty("aeromtk-recovery-retry", "power-cycle-required");
+    IOLockLock(fHwLock);
+    bool requested = false;
+    while (!stopping()) {
+        if (fPowerRetry.take(isPowerOn(), stopping())) { requested = true; break; }
+        IOLockSleep(fHwLock, &fWorkEvent, THREAD_UNINT);
+    }
+    const bool allow = requested && !stopping() && isPowerOn() &&
+                       airport_recovery::canRetry(*fRingBridge, limited, step);
+    IOLockUnlock(fHwLock);
+    return allow;
 }
 
 void AeroMTK::workerMain() {
     IOSleep(500);
-    if (fStopping) { fWorkerExited = true; return; }
+    if (stopping()) return;
 
     const bool hwOk = fRingBridge->activateFullPipeline();
     fHwActive = hwOk;
     setProperty("aeromtk-wfdma", hwOk ? "active" : "failed");
     setProperty("aeromtk-wfdma-stage", fRingBridge->activateStage(), 32);
     IOLog("AeroMTK: WFDMA activate=%d stage=%u\n", hwOk ? 1 : 0, fRingBridge->activateStage());
-    if (!hwOk || fStopping) { fWorkerExited = true; return; }
+    if (!hwOk || stopping()) return;
 
     uint8_t mac[6] = {};
     if (fCore->loadFirmwareAndMac(mac)) {
@@ -829,13 +952,12 @@ void AeroMTK::workerMain() {
         setProperty("aeromtk-fw", "ready");
         setProperty("aeromtk-mac-mode", "hardware");
         IOLog("AeroMTK: FW ready\n");
-        if (fGate && !fStopping) {
-            fGate->runAction(&AeroMTK::publishPortsGated);
+        if (fGate && !stopping()) {
+            workerAction(&AeroMTK::publishPortsGated);
         }
     } else {
         setProperty("aeromtk-fw", "failed");
         IOLog("AeroMTK: FW load or MAC query failed\n");
-        fWorkerExited = true;
         return;
     }
 
@@ -844,41 +966,68 @@ void AeroMTK::workerMain() {
     uint32_t idleLoops = 0;
     uint64_t lastRssiNs = 0;
     uint64_t lastRoamCheckNs = 0;
+    airport_scan::Load scanLoad{};
     uint32_t sweepId = 0;
     auto finishScan = [&](uint32_t id) {
-        if (id && fGate && !fStopping)
-            fGate->runAction(&AeroMTK::pushScanGated,
+        if (id && fGate && !stopping())
+            workerAction(&AeroMTK::pushScanGated,
                              reinterpret_cast<void*>(static_cast<uintptr_t>(id)));
     };
-    while (!fStopping) {
+    while (!stopping()) {
         const bool fault = fRingBridge->runtimeFailed();
         const uint64_t ms = Mt7922Core::scanMs();
-        const bool stalled = watch.stalled(ms, fPowerOn && fCore->associated(),
-            fTxSent, fRxDelivered, fCore->txFreeConsumed(), fCore->txDropSubmitExhausted());
+        const bool trafficBusy = scanLoad.sample(ms,
+            __atomic_load_n(&fTxSent, __ATOMIC_RELAXED) +
+            __atomic_load_n(&fRxDelivered, __ATOMIC_RELAXED));
+        const bool stalled = watch.stalled(ms, isPowerOn() && fCore->associated(),
+            __atomic_load_n(&fTxSent, __ATOMIC_RELAXED),
+            __atomic_load_n(&fRxDelivered, __ATOMIC_RELAXED),
+            fCore->txFreeConsumed(), fCore->txDropSubmitExhausted() + fCore->txDropSubmitExpired());
         if (fault || stalled) {
             const char* reason = fRingBridge->rings().failed() ? "data-ring" :
-                                 (fault ? "mcu" : "tx-stall");
+                                 (fault ? "mcu" : (watch.sawRx ? "tx-stall-rx-live" : "tx-stall"));
+            const uint32_t ringFail = fRingBridge->rings().lastFailReason();
+            const uint32_t scatterDrop = fRingBridge->rings().rxScatterDropped();
+            IOLog("AeroMTK: data-path fault cause=%s ringFail=%u scatter=%u\n",
+                  reason, ringFail, scatterDrop);
             setProperty("aeromtk-recovery-cause", reason);
+            setProperty("aeromtk-ring-fail-reason", ringFail, 32);
+            setProperty("aeromtk-rx-scatter-drop", scatterDrop, 32);
             setProperty("aeromtk-recovery-exhausted", fCore->txDropSubmitExhausted(), 32);
-            if (!fGate || fGate->runAction(&AeroMTK::recoveryGated) != kIOReturnSuccess)
+            setProperty("aeromtk-recovery-expired", fCore->txDropSubmitExpired(), 32);
+            if (!fGate || workerAction(&AeroMTK::recoveryGated) != kIOReturnSuccess)
                 break;
             sweepId = 0;
             const bool allowed = budget.take(ms);
             setProperty("aeromtk-recovery-attempts", budget.attempts, 32);
             setProperty("aeromtk-wfdma", "recovering");
-            if (!allowed || !recoverDataPath()) {
+            uint32_t failedStep = 0;
+            if (!allowed || !recoverDataPath(&failedStep)) {
                 if (!allowed) deactivateHardware();
                 setProperty("aeromtk-wfdma", allowed ? "recovery-failed" : "recovery-limited");
                 setProperty("aeromtk-fw", "unavailable");
-                fWorkerExited = true;
-                return;
+                if (!awaitPowerRetry(!allowed, failedStep)) {
+                    setProperty("aeromtk-recovery-retry", "unavailable");
+                    return;
+                }
+                setProperty("aeromtk-recovery-retry", "running");
+                setProperty("aeromtk-wfdma", "recovering");
+                if (stopping() || !isPowerOn() || !recoverDataPath(&failedStep)) {
+                    setProperty("aeromtk-wfdma", "recovery-failed");
+                    setProperty("aeromtk-recovery-retry", "failed");
+                    return;
+                }
+                // Preserve the automatic budget and its minimum spacing.
+                budget.last = Mt7922Core::scanMs();
+                setProperty("aeromtk-recovery-retry", "succeeded");
             }
             watch = {};
+            scanLoad = {};
             idleLoops = 0;
             lastRssiNs = lastRoamCheckNs = 0;
             setProperty("aeromtk-wfdma", "active");
             setProperty("aeromtk-fw", "ready");
-            if (fGate->runAction(&AeroMTK::recoveryGated, this) != kIOReturnSuccess)
+            if (workerAction(&AeroMTK::recoveryGated, this) != kIOReturnSuccess)
                 break;
             continue;
         }
@@ -891,7 +1040,23 @@ void AeroMTK::workerMain() {
             const bool abort = (sweepId != 0 && !fScanTicket.matches(sweepId)) ||
                                fJoinRequested || fLeaveRequested;
             IOLockUnlock(fHwLock);
-            if (fCore->advanceOnlineScan(abort || !fPowerOn)) {
+            const uint64_t checkedAt = Mt7922Core::scanMs();
+            if (!abort && isPowerOn() && fCore->associated() && fCore->scanNeedsFinalPoll()) {
+                uint8_t deadlineMac[6] = {};
+                snapshotStationMac(deadlineMac);
+                bool peerLeft = false;
+                (void)fCore->pollOnlineRx(deadlineMac, &AeroMTK::deliverRxEth, this, peerLeft);
+                flushRxQueue();
+                if (peerLeft) {
+                    finishScan(sweepId);
+                    sweepId = 0;
+                    workerAction(&AeroMTK::linkDownGated, const_cast<char*>("peer-left"));
+                    continue;
+                }
+            }
+            if (stopping()) break;
+            if (fCore->advanceScanAfterCheck(checkedAt, abort || !isPowerOn(), trafficBusy ||
+                    __atomic_load_n(&fTxCount, __ATOMIC_ACQUIRE) >= 16u)) {
                 finishScan(sweepId);
                 sweepId = 0;
             }
@@ -899,10 +1064,11 @@ void AeroMTK::workerMain() {
         PendingJoin pj{};
         IOLockLock(fHwLock);
         if (!fCore->associated()) {
-            while (!fStopping && !fScanTicket.queued && !fJoinRequested && !fLeaveRequested) {
+            while (!stopping() && !fScanTicket.queued && !fJoinRequested && !fLeaveRequested) {
                 IOLockSleep(fHwLock, &fWorkEvent, THREAD_UNINT);
             }
         }
+        if (stopping()) { IOLockUnlock(fHwLock); break; }
         if (fLeaveRequested && !fCore->onlineActive()) { fLeaveRequested = false; doLeave = true; }
         if (fJoinRequested && !doLeave && !fCore->onlineActive()) {
             fJoinRequested = false;
@@ -910,7 +1076,11 @@ void AeroMTK::workerMain() {
             pj = fPendingJoin;
             kwpa2_wipe(&fPendingJoin, sizeof(fPendingJoin));
         }
-        if (!doJoin && !doLeave && !fCore->onlineActive()) scanId = fScanTicket.take();
+        bool waitedForTx = false;
+        if (!doJoin && !doLeave && !fCore->onlineActive() && fScanTicket.queued) {
+            scanId = fScanTicket.take(ms, fCore->associated());
+            waitedForTx = scanId && fScanTicket.waiting;
+        }
         uint8_t curMac[6] = {};
         memcpy(curMac, fMac, sizeof(curMac));
         IOLockUnlock(fHwLock);
@@ -923,7 +1093,7 @@ void AeroMTK::workerMain() {
         if (doJoin) {
             const uint32_t joinSeq = pj.seq;
             auto stillCurrent = [&]() -> bool {
-                return fPowerOn && !fStopping &&
+                return isPowerOn() && !stopping() &&
                        joinSeq == __atomic_load_n(&fCmdSeq, __ATOMIC_ACQUIRE);
             };
             if (!stillCurrent()) {
@@ -937,36 +1107,38 @@ void AeroMTK::workerMain() {
             if (!cand && stillCurrent()) {
                 if (!fCore->associated()) {
                     (void)fCore->runHardwareScan(curMac, stillCurrent, pj.ssid, static_cast<uint8_t>(pj.ssidLen));
-                    if (fGate && !fStopping) fGate->runAction(&AeroMTK::pushScanGated, nullptr);
+                    if (fGate && !stopping()) workerAction(&AeroMTK::pushScanGated, nullptr);
                 } else if (pj.ssidLen > 0 && pj.ssidLen <= 32 &&
                            fCore->beginOnlineScan(false, pj.ssid, static_cast<uint8_t>(pj.ssidLen), true)) {
-                    // While associated, run a non-disruptive directed split-scan for a missing
+                    // While associated, run a non-disruptive directed short-batch scan for a missing
                     // or hidden target SSID while keeping normal TX/RX alive; abort early once found.
-                    ++fOnlineScans;
+                    __atomic_fetch_add(&fOnlineScans, 1u, __ATOMIC_RELAXED);
                     const uint64_t probeStart = Mt7922Core::scanMs();
                     bool peerLeft = false;
-                    while (fCore->onlineActive() && fCore->associated() && stillCurrent()) {
+                    while (fCore->onlineActive() && fCore->associated() && !fRingBridge->runtimeFailed() && stillCurrent()) {
                         drainTxQueue();
+                        const uint64_t checkedAt = Mt7922Core::scanMs();
                         (void)fCore->pollOnlineRx(curMac, &AeroMTK::deliverRxEth, this, peerLeft);
+                        flushRxQueue();
                         if (peerLeft) {
-                            if (fGate && !fStopping)
-                                fGate->runAction(&AeroMTK::linkDownGated, const_cast<char*>("peer-left"));
+                            if (fGate && !stopping())
+                                workerAction(&AeroMTK::linkDownGated, const_cast<char*>("peer-left"));
                             break;
                         }
                         const bool foundEarly = (fCore->selectCandidate(pj.ssid, pj.ssidLen, pj.bssid, keyed) != nullptr);
                         const bool timedOut = (Mt7922Core::scanMs() - probeStart >= 2500ULL);
-                        if (fCore->advanceOnlineScan(foundEarly || timedOut || !stillCurrent())) break;
+                        if (fCore->advanceScanAfterCheck(checkedAt, foundEarly || timedOut || !stillCurrent())) break;
                         IOSleep(1);
                     }
-                    if (fGate && !fStopping) fGate->runAction(&AeroMTK::pushScanGated, nullptr);
+                    if (fGate && !stopping()) workerAction(&AeroMTK::pushScanGated, nullptr);
                 }
                 cand = fCore->selectCandidate(pj.ssid, pj.ssidLen, pj.bssid, keyed);
             }
             // Validate target & security BEFORE disturbing any live association.
             if (!stillCurrent() || !cand || !fCore->canConnect(*cand, keyed ? pj.key : nullptr, pj.keyLen, pj.keyType)) {
                 kwpa2_wipe(&pj, sizeof(pj));
-                if (stillCurrent() && fGate && !fStopping) {
-                    fGate->runAction(&AeroMTK::joinFailGated,
+                if (stillCurrent() && fGate && !stopping()) {
+                    workerAction(&AeroMTK::joinFailGated,
                                      reinterpret_cast<void*>(static_cast<uintptr_t>(joinSeq)),
                                      nullptr);
                 }
@@ -976,8 +1148,8 @@ void AeroMTK::workerMain() {
             // Reuse the existing live link only if target AP, credentials, and station MAC are identical.
             if (fCore->isSameAssociation(*cand, keyed ? pj.key : nullptr, pj.keyLen, pj.keyType, curMac)) {
                 kwpa2_wipe(&pj, sizeof(pj));
-                if (fGate && !fStopping &&
-                    fGate->runAction(&AeroMTK::joinReuseGated,
+                if (fGate && !stopping() &&
+                    workerAction(&AeroMTK::joinReuseGated,
                                      reinterpret_cast<void*>(static_cast<uintptr_t>(joinSeq))) == kIOReturnSuccess) {
                     idleLoops = 0;
                     continue;
@@ -1000,8 +1172,8 @@ void AeroMTK::workerMain() {
                 fScratch->joinPrev.wpa2, fScratch->joinTarget.wpa2, keyed);
 
             // Transition OS link state cleanly to joining BEFORE tearing down hardware.
-            if (fGate && !fStopping &&
-                fGate->runAction(&AeroMTK::joinBeginGated,
+            if (fGate && !stopping() &&
+                workerAction(&AeroMTK::joinBeginGated,
                                  reinterpret_cast<void*>(static_cast<uintptr_t>(joinSeq))) != kIOReturnSuccess) {
                 kwpa2_wipe(&pj, sizeof(pj));
                 idleLoops = 0;
@@ -1018,8 +1190,8 @@ void AeroMTK::workerMain() {
             kwpa2_wipe(&pj, sizeof(pj));
             if (joined) {
                 IOReturn kr = kIOReturnAborted;
-                if (fGate && !fStopping) {
-                    kr = fGate->runAction(&AeroMTK::linkUpGated, &up,
+                if (fGate && !stopping()) {
+                    kr = workerAction(&AeroMTK::linkUpGated, &up,
                                           reinterpret_cast<void*>(static_cast<uintptr_t>(joinSeq)));
                 }
                 if (kr == kIOReturnSuccess) {
@@ -1028,8 +1200,8 @@ void AeroMTK::workerMain() {
                     fCore->disconnect(curMac);
                 }
             } else if (stillCurrent()) {
-                if (fGate && !fStopping) {
-                    fGate->runAction(&AeroMTK::joinFailGated,
+                if (fGate && !stopping()) {
+                    workerAction(&AeroMTK::joinFailGated,
                                      reinterpret_cast<void*>(static_cast<uintptr_t>(joinSeq)),
                                      reinterpret_cast<void*>(1));
                 }
@@ -1037,7 +1209,7 @@ void AeroMTK::workerMain() {
             idleLoops = 0;
             continue;
         }
-        if (scanId && fPowerOn && __atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) && !fStopping) {
+        if (scanId && isPowerOn() && __atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) && !stopping()) {
             auto current = [&] {
                 IOLockLock(fHwLock);
                 const bool valid = fScanTicket.matches(scanId) && !fJoinRequested && !fLeaveRequested;
@@ -1045,51 +1217,83 @@ void AeroMTK::workerMain() {
                 return valid;
             };
             if (!fCore->associated()) {
-                (void)fCore->runHardwareScan(curMac, current);
+                // Do not turn a delayed menu refresh into a disconnected scan.
+                if (!waitedForTx) (void)fCore->runHardwareScan(curMac, current);
                 finishScan(scanId);
                 idleLoops = 0;
                 continue;
             }
             IOSimpleLockLock(fTxLock);
-            const bool busy = !fDataActive || fTxCount >= 16u || fCore->hasPendingTx();
+            const bool active = fDataActive;
+            const bool congested = fTxCount >= 16u || fCore->hasPendingTx();
             IOSimpleLockUnlock(fTxLock);
-            if (current() && fCore->beginOnlineScan(busy)) {
+            const uint64_t admission = Mt7922Core::scanMs();
+            IOLockLock(fHwLock);
+            const bool valid = fScanTicket.matches(scanId) && !fJoinRequested && !fLeaveRequested;
+            const bool expired = fScanTicket.expired(admission);
+            const bool defer = valid && active && congested && !fCore->scanCooling(admission) &&
+                               fScanTicket.deferTx(scanId, admission);
+            IOLockUnlock(fHwLock);
+            if (defer) {
+                if (!waitedForTx) __atomic_fetch_add(&fScanTxWait, 1u, __ATOMIC_RELAXED);
+            } else if (valid && active && !congested && !expired && current() && fCore->beginOnlineScan(false)) {
                 sweepId = scanId;
-                ++fOnlineScans;
+                if (waitedForTx) __atomic_fetch_add(&fScanTxResumed, 1u, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&fOnlineScans, 1u, __ATOMIC_RELAXED);
             } else {
-                if (busy) ++fOnlineScanBusy;
-                ++fCachedScans;
+                if (valid) {
+                    if (!active || congested || expired)
+                        __atomic_fetch_add(&fOnlineScanBusy, 1u, __ATOMIC_RELAXED);
+                    __atomic_fetch_add(&fCachedScans, 1u, __ATOMIC_RELAXED);
+                }
                 finishScan(scanId);
             }
             // Fall through: scanning must never suspend the online loop.
         }
 
-        if (fCore->associated() && !fStopping) {
-            const uint32_t prevTx = fTxSent;
+        if (fCore->associated() && !stopping()) {
+            const uint32_t prevTx = __atomic_load_n(&fTxSent, __ATOMIC_RELAXED);
             drainTxQueue();
-            const bool didTx = (fTxSent != prevTx);
-
             bool peerLeft = false;
-            const bool didRx = fCore->pollOnlineRx(curMac, &AeroMTK::deliverRxEth, this, peerLeft);
+            bool didRx = false;
+            if (fCore->hasPendingTx() && !stopping()) {
+                // Immediately drain WA TX_FREE ring on TX backpressure and retry TX once.
+                didRx = fCore->pollWaOnline(curMac, &AeroMTK::deliverRxEth, this, peerLeft);
+                flushRxQueue();
+                if (peerLeft) {
+                    finishScan(sweepId);
+                    sweepId = 0;
+                    if (fGate && !stopping())
+                        workerAction(&AeroMTK::linkDownGated, const_cast<char*>("peer-left"));
+                    continue;
+                }
+                drainTxQueue();
+            }
+            const bool didTx = (__atomic_load_n(&fTxSent, __ATOMIC_RELAXED) != prevTx);
+
+            if (fCore->pollOnlineRx(curMac, &AeroMTK::deliverRxEth, this, peerLeft)) {
+                didRx = true;
+            }
+            flushRxQueue();
             if (peerLeft) {
                 finishScan(sweepId);
                 sweepId = 0;
-                if (fGate && !fStopping)
-                    fGate->runAction(&AeroMTK::linkDownGated, const_cast<char*>("peer-left"));
+                if (fGate && !stopping())
+                    workerAction(&AeroMTK::linkDownGated, const_cast<char*>("peer-left"));
                 continue;
             }
 
             if (fCore->tickLinkWatch(curMac)) {
                 finishScan(sweepId);
                 sweepId = 0;
-                if (fGate && !fStopping)
-                    fGate->runAction(&AeroMTK::linkDownGated, const_cast<char*>("link-lost"));
+                if (fGate && !stopping())
+                    workerAction(&AeroMTK::linkDownGated, const_cast<char*>("link-lost"));
                 continue;
             }
             fCore->tickTxBa(curMac);
 
             const uint64_t t = nowNs();
-            if (t >= lastRoamCheckNs + 1000000000ULL && fPowerOn && !fCore->onlineActive() && !fCore->hasPendingTx()) {
+            if (t >= lastRoamCheckNs + 1000000000ULL && isPowerOn() && !fCore->onlineActive() && !fCore->hasPendingTx()) {
                 lastRoamCheckNs = t;
                 IOLockLock(fHwLock);
                 const bool userPending = fJoinRequested || fLeaveRequested || fScanTicket.queued;
@@ -1101,33 +1305,33 @@ void AeroMTK::workerMain() {
                         const bool busy = !fDataActive || fTxCount >= 16u;
                         IOSimpleLockUnlock(fTxLock);
                         const auto& cur = fCore->currentAp();
-                        if (!busy && fCore->beginOnlineScan(false, cur.ssid, cur.ssidLen, true)) {
+                        if (!busy && !trafficBusy && fCore->beginOnlineScan(false, cur.ssid, cur.ssidLen, true)) {
                             fCore->recordRoamProbe();
-                            ++fOnlineScans;
+                            __atomic_fetch_add(&fOnlineScans, 1u, __ATOMIC_RELAXED);
                         }
                     } else if (rd.action == airport_link::RoamPolicy::Action::Roam) {
                         const uint32_t roamSeq = __atomic_load_n(&fCmdSeq, __ATOMIC_ACQUIRE);
                         fScratch->joinPrev = fCore->currentAp();
-                        if (fGate && !fStopping &&
-                            fGate->runAction(&AeroMTK::roamPauseTxGated,
+                        if (fGate && !stopping() &&
+                            workerAction(&AeroMTK::roamPauseTxGated,
                                              reinterpret_cast<void*>(static_cast<uintptr_t>(roamSeq))) == kIOReturnSuccess) {
                             rz616_wifi_link_info up{};
                             bool restored = false;
                             const bool ok = fCore->roamWithRestore(curMac, fScratch->roamTarget, fScratch->joinPrev, up, restored);
                             if (ok) {
                                 IOReturn kr = kIOReturnAborted;
-                                if (fGate && !fStopping) {
-                                    kr = fGate->runAction(&AeroMTK::roamCommitGated, &up,
+                                if (fGate && !stopping()) {
+                                    kr = workerAction(&AeroMTK::roamCommitGated, &up,
                                                           reinterpret_cast<void*>(static_cast<uintptr_t>(roamSeq)),
                                                           restored ? reinterpret_cast<void*>(1) : nullptr);
                                 }
                                 if (kr == kIOReturnSuccess) {
                                     if (!restored) {
-                                        ++fRoamOk;
+                                        __atomic_fetch_add(&fRoamOk, 1u, __ATOMIC_RELAXED);
                                         fCore->recordRoamSuccess();
                                     } else {
-                                        ++fRoamFail;
-                                        ++fRoamRestore;
+                                        __atomic_fetch_add(&fRoamFail, 1u, __ATOMIC_RELAXED);
+                                        __atomic_fetch_add(&fRoamRestore, 1u, __ATOMIC_RELAXED);
                                         fCore->recordRoamFailure(fScratch->roamTarget.bssid);
                                     }
                                     lastRssiNs = nowNs();
@@ -1135,10 +1339,10 @@ void AeroMTK::workerMain() {
                                     fCore->disconnect(curMac);
                                 }
                             } else {
-                                ++fRoamFail;
+                                __atomic_fetch_add(&fRoamFail, 1u, __ATOMIC_RELAXED);
                                 fCore->recordRoamFailure(fScratch->roamTarget.bssid);
-                                if (roamSeq == __atomic_load_n(&fCmdSeq, __ATOMIC_ACQUIRE) && fGate && !fStopping) {
-                                    fGate->runAction(&AeroMTK::joinFailGated,
+                                if (roamSeq == __atomic_load_n(&fCmdSeq, __ATOMIC_ACQUIRE) && fGate && !stopping()) {
+                                    workerAction(&AeroMTK::joinFailGated,
                                                      reinterpret_cast<void*>(static_cast<uintptr_t>(roamSeq)),
                                                      reinterpret_cast<void*>(1));
                                 }
@@ -1152,21 +1356,25 @@ void AeroMTK::workerMain() {
 
             if (t >= lastRssiNs + 3000000000ULL) {
                 lastRssiNs = t;
-                if (fGate && !fStopping) {
+                if (fGate && !stopping()) {
                     LiveMetricsArg m{fCore->liveRssi(), fCore->livePhy()};
-                    fGate->runAction(&AeroMTK::metricsGated, &m);
+                    workerAction(&AeroMTK::metricsGated, &m);
                 }
             }
 
-            if (didTx || didRx || __atomic_load_n(&fTxCount, __ATOMIC_ACQUIRE) != 0u) {
+            if (didTx || didRx) {
                 idleLoops = 0;
             } else if (fCore->hasPendingTx()) {
+                // A blocked head also blocks the queued tail. Do not spin at
+                // full speed until the next retry when TX_FREE is quiet.
                 idleLoops = 0;
-                IODelay(100);
+                IODelay(15);
+            } else if (__atomic_load_n(&fTxCount, __ATOMIC_ACQUIRE) != 0u) {
+                idleLoops = 0;
             } else {
                 ++idleLoops;
-                if (idleLoops < 80u) IODelay(25);
-                else if (idleLoops < 400u) IOSleep(1);
+                if (idleLoops < 120u) IODelay(20);
+                else if (idleLoops < 2000u) IOSleep(1);
                 else IOSleep(2);
             }
         }
@@ -1176,11 +1384,10 @@ void AeroMTK::workerMain() {
         snapshotStationMac(curMac);
         fCore->disconnect(curMac);
     }
-    fWorkerExited = true;
 }
 
 void AeroMTK::pushScanResultsLocked(bool finishScan) {
-    if (!fCore || !fScanCache || !fWifiIface) return;
+    if (!fCore || !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) || !fScanCache || !fWifiIface) return;
     fScanCount = 0;
     const uint32_t total = fCore->apCount();
     for (uint32_t i = 0; i < total && i < kMaxScanCache; ++i) {
@@ -1220,9 +1427,11 @@ void AeroMTK::pushScanResultsLocked(bool finishScan) {
         postEvent(0xed, &st, 4);
         postEvent(10, &st, 4);
     }
-    setProperty("aeromtk-online-scans", fOnlineScans, 32);
-    setProperty("aeromtk-cached-scans", fCachedScans, 32);
-    setProperty("aeromtk-online-scan-busy", fOnlineScanBusy, 32);
+    setProperty("aeromtk-online-scans", __atomic_load_n(&fOnlineScans, __ATOMIC_RELAXED), 32);
+    setProperty("aeromtk-cached-scans", __atomic_load_n(&fCachedScans, __ATOMIC_RELAXED), 32);
+    setProperty("aeromtk-online-scan-busy", __atomic_load_n(&fOnlineScanBusy, __ATOMIC_RELAXED), 32);
+    setProperty("aeromtk-scan-tx-wait", __atomic_load_n(&fScanTxWait, __ATOMIC_RELAXED), 32);
+    setProperty("aeromtk-scan-tx-resumed", __atomic_load_n(&fScanTxResumed, __ATOMIC_RELAXED), 32);
     setProperty("aeromtk-online-scan-done", fCore->onlineScanDoneCount(), 32);
     setProperty("aeromtk-online-scan-cancel", fCore->onlineScanCancelCount(), 32);
     setProperty("aeromtk-online-scan-timeout", fCore->onlineScanTimeoutCount(), 32);
@@ -1230,12 +1439,43 @@ void AeroMTK::pushScanResultsLocked(bool finishScan) {
     setProperty("aeromtk-last-scan-rx", fCore->lastScanRxFrames(), 32);
     setProperty("aeromtk-last-scan-chans", fCore->lastScanCompletedChannels(), 32);
     setProperty("aeromtk-last-scan-ms", fCore->lastScanDurationMs(), 32);
+    setProperty("aeromtk-last-scan-batches", fCore->lastScanBatches(), 32);
+    setProperty("aeromtk-last-scan-seq-mismatch", fCore->lastScanMismatches(), 32);
+    setProperty("aeromtk-last-scan-invalid-count", fCore->lastScanInvalidCounts(), 32);
+    setProperty("aeromtk-last-scan-done-evt", fCore->lastScanDoneEvt(), 32);
+    setProperty("aeromtk-scan-short-events", fCore->scanShortEvents(), 32);
+    setProperty("aeromtk-last-scan-budget-ms", fCore->scanBatchBudgetMs(), 32);
+    setProperty("aeromtk-scan-deadline-hits", fCore->scanDeadlineHits(), 32);
+    setProperty("aeromtk-last-scan-raw-wm", fCore->scanTrace().wm, 32);
+    setProperty("aeromtk-last-scan-raw-wa", fCore->scanTrace().wa, 32);
+    setProperty("aeromtk-last-scan-raw-data", fCore->scanTrace().data, 32);
+    setProperty("aeromtk-last-scan-raw-candidates", fCore->scanTrace().candidates, 32);
+    setProperty("aeromtk-last-scan-raw-padded", fCore->scanTrace().padded, 32);
+    setProperty("aeromtk-last-scan-raw-wm-pre-cancel", fCore->scanTrace().wmPreCancel, 32);
+    setProperty("aeromtk-last-scan-raw-rx-events", fCore->scanTrace().rxEvents, 32);
+    setProperty("aeromtk-last-scan-raw-normal-mcu", fCore->scanTrace().normalMcu, 32);
+    setProperty("aeromtk-last-scan-raw-bad-event-len", fCore->scanTrace().badEventLen, 32);
+    setProperty("aeromtk-last-scan-raw-done-len", fCore->scanTrace().doneLen, 32);
+    setProperty("aeromtk-last-scan-raw-routed", fCore->scanTrace().routed, 32);
+    setProperty("aeromtk-last-scan-raw-accepted", fCore->scanTrace().accepted, 32);
+    setProperty("aeromtk-last-scan-raw-last", fCore->scanTrace().last, 32);
+    setProperty("aeromtk-last-scan-raw-last-ms", fCore->scanTrace().lastMs, 32);
+    setProperty("aeromtk-last-scan-raw-done", fCore->scanTrace().done, 32);
+    setProperty("aeromtk-last-scan-raw-done-ms", fCore->scanTrace().doneMs, 32);
+    setProperty("aeromtk-scan-submit-retries", fCore->scanSubmitRetries(), 32);
+    setProperty("aeromtk-scan-submit-timeouts", fCore->scanSubmitTimeouts(), 32);
+    setProperty("aeromtk-scan-away", fCore->scanAwayNotices(), 32);
+    setProperty("aeromtk-scan-return", fCore->scanReturnNotices(), 32);
+    setProperty("aeromtk-scan-idle-events", fCore->scanIdleEvents(), 32);
+    setProperty("aeromtk-scan-absence-events", fCore->scanAbsenceEvents(), 32);
+    setProperty("aeromtk-last-scan-evt", fCore->lastScanEvtDiag(), 32);
 }
 
 IOReturn AeroMTK::requestScan() {
-    if (!fStarted || fStopping || !fPowerOn || !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) || !fPortPublished || !fHwLock) return kIOReturnNotReady;
+    if (!started() || stopping() || !isPowerOn() || !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) || !fPortPublished || !fHwLock) return kIOReturnNotReady;
     if (fLinkState != 2) syncFromWifiInterfaceMac();
     IOLockLock(fHwLock);
+    if (stopping()) { IOLockUnlock(fHwLock); return kIOReturnAborted; }
     fScanTicket.request();
     IOLockWakeup(fHwLock, &fWorkEvent, false);
     IOLockUnlock(fHwLock);
@@ -1265,14 +1505,14 @@ void AeroMTK::storeKey(const uint8_t* keyData) {
     const uint32_t klen = *reinterpret_cast<const uint32_t*>(keyData + 4);
     const uint32_t ktype = *reinterpret_cast<const uint32_t*>(keyData + 8);
     clearStoredKey();
-    if (!fPowerOn || klen < 8 || klen > 64) return;
+    if (!isPowerOn() || klen < 8 || klen > 64) return;
     memcpy(fStoredKey, keyData, klen + 16);
     fStoredKeyLen = klen;
     fStoredKeyType = ktype;
 }
 
 IOReturn AeroMTK::requestJoin(const uint8_t* p) {
-    if (!fStarted || !fPowerOn || !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) || !fHwLock || !p) return kIOReturnNotReady;
+    if (!started() || !isPowerOn() || !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) || !fHwLock || !p) return kIOReturnNotReady;
     syncFromWifiInterfaceMac();
     const uint32_t ssidLen = *reinterpret_cast<const uint32_t*>(p + 0x1c);
     const uint32_t candCount = *reinterpret_cast<const uint32_t*>(p + 0x214);
@@ -1306,6 +1546,11 @@ IOReturn AeroMTK::requestJoin(const uint8_t* p) {
     clearStoredKey();
 
     IOLockLock(fHwLock);
+    if (stopping()) {
+        IOLockUnlock(fHwLock);
+        kwpa2_wipe(&pj, sizeof(pj));
+        return kIOReturnAborted;
+    }
     fPendingJoin = pj;
     kwpa2_wipe(&pj, sizeof(pj));
     fJoinRequested = true;
@@ -1395,7 +1640,7 @@ IOReturn AeroMTK::getPermanentHardwareAddress(IOEthernetAddress* addr) {
 }
 
 IOReturn AeroMTK::applyStationMac(const uint8_t newMac[6]) {
-    if (!fStarted || !fMacKnown || !newMac) return kIOReturnNotReady;
+    if (!started() || !fMacKnown || !newMac) return kIOReturnNotReady;
     if (!rz616_valid_station_mac(newMac)) return kIOReturnBadArgument;
     uint8_t prevMac[6] = {};
     bool isPrivate = false;
@@ -1450,7 +1695,7 @@ IOReturn AeroMTK::applyStationMac(const uint8_t newMac[6]) {
 }
 
 IOReturn AeroMTK::restoreHardwareStationMac() {
-    if (!fStarted || !fMacKnown) return kIOReturnNotReady;
+    if (!started() || !fMacKnown) return kIOReturnNotReady;
     uint8_t hw[6] = {};
     if (fHwLock) {
         IOLockLock(fHwLock);
@@ -1463,7 +1708,7 @@ IOReturn AeroMTK::restoreHardwareStationMac() {
 }
 
 void AeroMTK::syncFromWifiInterfaceMac() {
-    if (!fStarted || !fMacKnown || !fWifiIface) return;
+    if (!started() || !fMacKnown || !fWifiIface) return;
     OSObject* prop = fWifiIface->copyProperty(kIOMACAddress);
     OSData* data = OSDynamicCast(OSData, prop);
     uint8_t ifaceMac[6] = {};
@@ -1502,7 +1747,7 @@ bool AeroMTK::syncMacProperty(IOService* service, const char* key, bool permanen
 }
 
 IOReturn AeroMTK::syncStationMac(ifnet_t ifp, const char* stage) {
-    if (!fStarted || !fMacKnown) return kIOReturnNotReady;
+    if (!started() || !fMacKnown) return kIOReturnNotReady;
     uint8_t curMac[6] = {};
     snapshotStationMac(curMac);
     if (!syncMacProperty(this, kIOMACAddress, true) ||
@@ -1622,7 +1867,7 @@ UInt32 AeroMTK::outputPacket(mbuf_t m, void*) {
         __atomic_fetch_add(&fTxDropStats.badLen, 1u, __ATOMIC_RELAXED);
         return kIOReturnOutputDropped;
     }
-    if (!fTxBuf || !fTxLock) {
+    if (!fTxBuf || !fTxLock || !fScratch) {
         freePacket(m, 0);
         __atomic_fetch_add(&fTxDropStats.copyErr, 1u, __ATOMIC_RELAXED);
         return kIOReturnOutputDropped;
@@ -1641,13 +1886,13 @@ UInt32 AeroMTK::outputPacket(mbuf_t m, void*) {
         return kIOReturnOutputDropped;
     }
     const uint32_t slot = (fTxHead + fTxCount) & (kTxRingCap - 1);
-    if (mbuf_copydata(m, 0, len, fTxBuf + slot * kMaxFrameLen) != 0) {
+    if (mbuf_copydata(m, 0, len, fTxBuf + slot * kTxSlotStride + Mt7922Core::kTxHeadroom) != 0) {
         IOSimpleLockUnlock(fTxLock);
         freePacket(m, 0);
         __atomic_fetch_add(&fTxDropStats.copyErr, 1u, __ATOMIC_RELAXED);
         return kIOReturnOutputDropped;
     }
-    fTxLens[slot] = static_cast<uint16_t>(len);
+    fScratch->txLens[slot] = static_cast<uint16_t>(len);
     const uint32_t depth = fTxCount + 1u;
     __atomic_store_n(&fTxCount, depth, __ATOMIC_RELEASE);
     IOSimpleLockUnlock(fTxLock);
@@ -1697,9 +1942,10 @@ IOReturn AeroMTK::getCARD_CAPABILITIES(IO80211SkywalkInterface*, apple80211_capa
 IOReturn AeroMTK::getPOWER(IO80211SkywalkInterface*, apple80211_power_data* data) {
     if (!data) return kIOReturnBadArgument;
     uint8_t* p = reinterpret_cast<uint8_t*>(data);
+    const bool on = isPowerOn();
     *reinterpret_cast<uint32_t*>(p + 4) = 1;
-    *reinterpret_cast<uint32_t*>(p + 8) = fPowerOn ? 1u : 0u;
-    if (fPowerOn) notifyAvailable();
+    *reinterpret_cast<uint32_t*>(p + 8) = on ? 1u : 0u;
+    if (on) notifyAvailable();
     return kIOReturnSuccess;
 }
 
@@ -1707,9 +1953,15 @@ IOReturn AeroMTK::setPOWER(IO80211SkywalkInterface*, apple80211_power_data* data
     if (!data) return kIOReturnBadArgument;
     uint8_t* p = reinterpret_cast<uint8_t*>(data);
     const bool wantOn = (*reinterpret_cast<uint32_t*>(p + 8) != 0);
-    if (wantOn != fPowerOn) {
-        fPowerOn = wantOn;
+    if (wantOn != isPowerOn()) {
+        setPowerOn(wantOn);
         if (!wantOn) requestLeave();
+        if (fHwLock && !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE)) {
+            IOLockLock(fHwLock);
+            if (!stopping() && fPowerRetry.transition(wantOn))
+                IOLockWakeup(fHwLock, &fWorkEvent, false);
+            IOLockUnlock(fHwLock);
+        }
         if (fEtherIface && fEtherIface->isBound()) {
             if (wantOn) {
                 fLastAvailableNs = 0;
@@ -1764,7 +2016,7 @@ void AeroMTK::postAvailable(bool avail) {
 }
 
 void AeroMTK::notifyAvailable() {
-    if (!fPowerOn || !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) || !fMacKnown || !fPortPublished || !fWifiIface || !fEtherIface ||
+    if (!isPowerOn() || !__atomic_load_n(&fFwReady, __ATOMIC_ACQUIRE) || !fMacKnown || !fPortPublished || !fWifiIface || !fEtherIface ||
         !fEtherIface->isBound()) return;
     const uint64_t now = nowNs();
     if (fLastAvailableNs && now >= fLastAvailableNs &&
@@ -1787,7 +2039,7 @@ void AeroMTK::notifyAvailable() {
 }
 
 void AeroMTK::onEtherBound() {
-    if (fGate && fStarted) {
+    if (fGate && started()) {
         fGate->runAction(&AeroMTK::etherBoundGated);
     }
 }
